@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name">AuraSpace AI</string>
+    <string name="accessibility_service_description">Allows AuraSpace AI to observe the active app screen and perform human-like touch gestures when you start an agent session without Shizuku.</string>
+    <string name="notification_channel_name">AuraSpace AI Agent</string>
+    <string name="notification_channel_desc">Shows live status and quick Stop controls while an AI agent runs in the background.</string>
+    <string name="action_stop_ai">Stop AI</string>
+    <string name="action_pause_ai">Pause</string>
+    <string name="action_resume_ai">Resume</string>
+</resources>
