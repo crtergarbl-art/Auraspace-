@@ -86,34 +86,39 @@ class AuraAccessibilityService : AccessibilityService() {
                     override fun onSuccess(screenshot: ScreenshotResult) {
                         lastScreenshotError = 0
                         val buffer: HardwareBuffer = screenshot.hardwareBuffer
-                        val bytes = runCatching {
-                            val wrapped = Bitmap.wrapHardwareBuffer(buffer, screenshot.colorSpace)
-                                ?: return@runCatching null
-                            val software = wrapped.copy(Bitmap.Config.ARGB_8888, false)
-                                ?: run {
+                        val bytes = try {
+                            runCatching {
+                                val wrapped = Bitmap.wrapHardwareBuffer(buffer, screenshot.colorSpace)
+                                    ?: return@runCatching null
+                                val software = try {
+                                    wrapped.copy(Bitmap.Config.ARGB_8888, false)
+                                } finally {
                                     wrapped.recycle()
-                                    return@runCatching null
+                                } ?: return@runCatching null
+                                val scaled = if (software.width > 720) {
+                                    val ratio = 720f / software.width
+                                    Bitmap.createScaledBitmap(
+                                        software,
+                                        720,
+                                        (software.height * ratio).toInt().coerceAtLeast(1),
+                                        true
+                                    ).also { if (it !== software) software.recycle() }
+                                } else {
+                                    software
                                 }
-                            wrapped.recycle()
-                            val scaled = if (software.width > 720) {
-                                val ratio = 720f / software.width
-                                Bitmap.createScaledBitmap(
-                                    software,
-                                    720,
-                                    (software.height * ratio).toInt().coerceAtLeast(1),
-                                    true
-                                ).also { if (it !== software) software.recycle() }
-                            } else {
-                                software
-                            }
-                            _lastFrame.value = scaled.copy(Bitmap.Config.ARGB_8888, false)
-                            ByteArrayOutputStream().use { out ->
-                                scaled.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(30, 95), out)
-                                scaled.recycle()
-                                out.toByteArray()
-                            }
-                        }.getOrNull()
-                        buffer.close()
+                                try {
+                                    _lastFrame.value = scaled.copy(Bitmap.Config.ARGB_8888, false)
+                                    ByteArrayOutputStream().use { out ->
+                                        scaled.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(30, 95), out)
+                                        out.toByteArray()
+                                    }
+                                } finally {
+                                    scaled.recycle()
+                                }
+                            }.getOrNull()
+                        } finally {
+                            buffer.close()
+                        }
                         if (cont.isActive) cont.resume(bytes?.let { it to 0 })
                     }
 

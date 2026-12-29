@@ -18,7 +18,9 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import com.auraspace.app.model.UiNodeSummary
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -84,7 +86,7 @@ class WebSandboxManager(appContext: Context) {
             settings.mediaPlaybackRequiresUserGesture = false
             settings.allowFileAccess = false
             settings.allowContentAccess = false
-            settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             settings.cacheMode = WebSettings.LOAD_DEFAULT
             settings.userAgentString = settings.userAgentString.replace("; wv", "")
 
@@ -193,6 +195,28 @@ class WebSandboxManager(appContext: Context) {
         }
     }
 
+    fun destroy() {
+        val action: () -> Unit = {
+            val view = webView
+            webView = null
+            if (view != null) {
+                (view.parent as? ViewGroup)?.removeView(view)
+                runCatching {
+                    view.stopLoading()
+                    view.loadUrl("about:blank")
+                    view.clearHistory()
+                    view.removeAllViews()
+                    view.destroy()
+                }
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            action()
+        } else {
+            mainHandler.post(action)
+        }
+    }
+
     suspend fun loadUrl(rawUrl: String) {
         val normalized = normalizeHttpUrl(rawUrl) ?: return
         withContext(Dispatchers.Main) {
@@ -223,10 +247,14 @@ class WebSandboxManager(appContext: Context) {
             bitmap
         }
 
-        _lastFrame.value = scaled.copy(Bitmap.Config.ARGB_8888, false)
-        ByteArrayOutputStream().use { out ->
-            scaled.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(30, 95), out)
-            out.toByteArray()
+        try {
+            _lastFrame.value = scaled.copy(Bitmap.Config.ARGB_8888, false)
+            ByteArrayOutputStream().use { out ->
+                scaled.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(30, 95), out)
+                out.toByteArray()
+            }
+        } finally {
+            scaled.recycle()
         }
     }
 
@@ -280,21 +308,32 @@ class WebSandboxManager(appContext: Context) {
     suspend fun performHumanTap(normX: Float, normY: Float, holdMs: Long? = null) {
         val (px, py) = toPixels(normX, normY, jitterPx = 3f)
         val duration = holdMs ?: Random.nextLong(45L, 96L)
+        val downTime = SystemClock.uptimeMillis()
         withContext(Dispatchers.Main) {
             val view = obtainWebView()
             ensureMeasured(view)
-            val downTime = SystemClock.uptimeMillis()
             val down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, px, py, 0)
             view.dispatchTouchEvent(down)
             down.recycle()
         }
-        delay(duration)
-        withContext(Dispatchers.Main) {
-            val view = obtainWebView()
-            val eventTime = SystemClock.uptimeMillis()
-            val up = MotionEvent.obtain(eventTime - duration, eventTime, MotionEvent.ACTION_UP, px + Random.nextFloat() * 1.5f, py + Random.nextFloat() * 1.5f, 0)
-            view.dispatchTouchEvent(up)
-            up.recycle()
+        try {
+            delay(duration)
+            withContext(Dispatchers.Main) {
+                val view = obtainWebView()
+                val eventTime = SystemClock.uptimeMillis()
+                val up = MotionEvent.obtain(downTime, eventTime, MotionEvent.ACTION_UP, px + Random.nextFloat() * 1.5f, py + Random.nextFloat() * 1.5f, 0)
+                view.dispatchTouchEvent(up)
+                up.recycle()
+            }
+        } catch (e: CancellationException) {
+            withContext(NonCancellable + Dispatchers.Main) {
+                webView?.let { view ->
+                    val cancel = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_CANCEL, px, py, 0)
+                    view.dispatchTouchEvent(cancel)
+                    cancel.recycle()
+                }
+            }
+            throw e
         }
     }
 
@@ -321,25 +360,36 @@ class WebSandboxManager(appContext: Context) {
             down.recycle()
         }
 
-        for (i in 1..steps) {
-            val t = i.toFloat() / steps
-            val inv = 1f - t
-            val bx = inv * inv * x1 + 2 * inv * t * ctrlX + t * t * x2
-            val by = inv * inv * y1 + 2 * inv * t * ctrlY + t * t * y2
-            delay(stepDelay)
+        try {
+            for (i in 1..steps) {
+                val t = i.toFloat() / steps
+                val inv = 1f - t
+                val bx = inv * inv * x1 + 2 * inv * t * ctrlX + t * t * x2
+                val by = inv * inv * y1 + 2 * inv * t * ctrlY + t * t * y2
+                delay(stepDelay)
+                withContext(Dispatchers.Main) {
+                    val view = obtainWebView()
+                    val move = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, bx, by, 0)
+                    view.dispatchTouchEvent(move)
+                    move.recycle()
+                }
+            }
+
             withContext(Dispatchers.Main) {
                 val view = obtainWebView()
-                val move = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, bx, by, 0)
-                view.dispatchTouchEvent(move)
-                move.recycle()
+                val up = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, x2, y2, 0)
+                view.dispatchTouchEvent(up)
+                up.recycle()
             }
-        }
-
-        withContext(Dispatchers.Main) {
-            val view = obtainWebView()
-            val up = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, x2, y2, 0)
-            view.dispatchTouchEvent(up)
-            up.recycle()
+        } catch (e: CancellationException) {
+            withContext(NonCancellable + Dispatchers.Main) {
+                webView?.let { view ->
+                    val cancel = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_CANCEL, x1, y1, 0)
+                    view.dispatchTouchEvent(cancel)
+                    cancel.recycle()
+                }
+            }
+            throw e
         }
     }
 
@@ -400,28 +450,39 @@ class WebSandboxManager(appContext: Context) {
             down.recycle()
         }
 
-        delay(holdMs.coerceIn(380L, 1600L))
+        try {
+            delay(holdMs.coerceIn(380L, 1600L))
 
-        val steps = 16
-        val stepDelay = (dragDurationMs / steps).coerceAtLeast(14L)
-        for (i in 1..steps) {
-            val t = i.toFloat() / steps
-            val mx = x1 + (x2 - x1) * t
-            val my = y1 + (y2 - y1) * t
-            delay(stepDelay)
+            val steps = 16
+            val stepDelay = (dragDurationMs / steps).coerceAtLeast(14L)
+            for (i in 1..steps) {
+                val t = i.toFloat() / steps
+                val mx = x1 + (x2 - x1) * t
+                val my = y1 + (y2 - y1) * t
+                delay(stepDelay)
+                withContext(Dispatchers.Main) {
+                    val view = obtainWebView()
+                    val move = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, mx, my, 0)
+                    view.dispatchTouchEvent(move)
+                    move.recycle()
+                }
+            }
+
             withContext(Dispatchers.Main) {
                 val view = obtainWebView()
-                val move = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, mx, my, 0)
-                view.dispatchTouchEvent(move)
-                move.recycle()
+                val up = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, x2, y2, 0)
+                view.dispatchTouchEvent(up)
+                up.recycle()
             }
-        }
-
-        withContext(Dispatchers.Main) {
-            val view = obtainWebView()
-            val up = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, x2, y2, 0)
-            view.dispatchTouchEvent(up)
-            up.recycle()
+        } catch (e: CancellationException) {
+            withContext(NonCancellable + Dispatchers.Main) {
+                webView?.let { view ->
+                    val cancel = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_CANCEL, x1, y1, 0)
+                    view.dispatchTouchEvent(cancel)
+                    cancel.recycle()
+                }
+            }
+            throw e
         }
     }
 
@@ -461,29 +522,40 @@ class WebSandboxManager(appContext: Context) {
             down1.recycle()
         }
 
-        for (i in 1..steps) {
-            val t = i.toFloat() / steps
-            val offset = startOffset + (endOffset - startOffset) * t
-            delay(stepDelay)
+        try {
+            for (i in 1..steps) {
+                val t = i.toFloat() / steps
+                val offset = startOffset + (endOffset - startOffset) * t
+                delay(stepDelay)
+                withContext(Dispatchers.Main) {
+                    val view = obtainWebView()
+                    val move = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, 2, makeProps(), makeCoords(offset), 0, 0, 1f, 1f, 0, 0, 0, 0)
+                    view.dispatchTouchEvent(move)
+                    move.recycle()
+                }
+            }
+
             withContext(Dispatchers.Main) {
                 val view = obtainWebView()
-                val move = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, 2, makeProps(), makeCoords(offset), 0, 0, 1f, 1f, 0, 0, 0, 0)
-                view.dispatchTouchEvent(move)
-                move.recycle()
+                val now = SystemClock.uptimeMillis()
+                val props = makeProps()
+                val c = makeCoords(endOffset)
+                val up1 = MotionEvent.obtain(downTime, now, MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), 2, props, c, 0, 0, 1f, 1f, 0, 0, 0, 0)
+                view.dispatchTouchEvent(up1)
+                up1.recycle()
+                val up0 = MotionEvent.obtain(downTime, now + 10, MotionEvent.ACTION_UP, 1, arrayOf(props[0]), arrayOf(c[0]), 0, 0, 1f, 1f, 0, 0, 0, 0)
+                view.dispatchTouchEvent(up0)
+                up0.recycle()
             }
-        }
-
-        withContext(Dispatchers.Main) {
-            val view = obtainWebView()
-            val now = SystemClock.uptimeMillis()
-            val props = makeProps()
-            val c = makeCoords(endOffset)
-            val up1 = MotionEvent.obtain(downTime, now, MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), 2, props, c, 0, 0, 1f, 1f, 0, 0, 0, 0)
-            view.dispatchTouchEvent(up1)
-            up1.recycle()
-            val up0 = MotionEvent.obtain(downTime, now + 10, MotionEvent.ACTION_UP, 1, arrayOf(props[0]), arrayOf(c[0]), 0, 0, 1f, 1f, 0, 0, 0, 0)
-            view.dispatchTouchEvent(up0)
-            up0.recycle()
+        } catch (e: CancellationException) {
+            withContext(NonCancellable + Dispatchers.Main) {
+                webView?.let { view ->
+                    val cancel = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_CANCEL, cx, cy, 0)
+                    view.dispatchTouchEvent(cancel)
+                    cancel.recycle()
+                }
+            }
+            throw e
         }
     }
 

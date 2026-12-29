@@ -11,10 +11,13 @@ import android.util.Xml
 import com.auraspace.app.IAuraShellService
 import com.auraspace.app.model.UiNodeSummary
 import com.example.BuildConfig
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.xmlpull.v1.XmlPullParser
 import rikka.shizuku.Shizuku
@@ -36,8 +39,16 @@ class ShizukuSandboxManager(private val context: Context) {
     private val _lastFrame = MutableStateFlow<Bitmap?>(null)
     val lastFrame: StateFlow<Bitmap?> = _lastFrame.asStateFlow()
 
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     @Volatile
     private var shellService: IAuraShellService? = null
+
+    @Volatile
+    private var displayWidth: Int = 720
+
+    @Volatile
+    private var displayHeight: Int = 1280
 
     private val userServiceArgs by lazy {
         Shizuku.UserServiceArgs(ComponentName(context, UserService::class.java))
@@ -51,20 +62,22 @@ class ShizukuSandboxManager(private val context: Context) {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
             val stub = IAuraShellService.Stub.asInterface(service)
             shellService = stub
-            val displayId = runCatching {
-                stub?.createVirtualDisplay(720, 1280, 320) ?: -1
-            }.getOrDefault(-1)
-            _status.value = _status.value.copy(
-                isAvailable = true,
-                hasPermission = true,
-                isBound = stub != null,
-                virtualDisplayId = displayId,
-                message = if (displayId > 0) {
-                    "Virtual Display #$displayId ready"
-                } else {
-                    "Shizuku connected"
-                }
-            )
+            scope.launch {
+                val displayId = runCatching {
+                    stub?.createVirtualDisplay(displayWidth, displayHeight, 320) ?: -1
+                }.getOrDefault(-1)
+                _status.value = _status.value.copy(
+                    isAvailable = true,
+                    hasPermission = true,
+                    isBound = stub != null && runCatching { stub.asBinder()?.isBinderAlive == true }.getOrDefault(false),
+                    virtualDisplayId = displayId,
+                    message = if (displayId > 0) {
+                        "Virtual Display #$displayId ready"
+                    } else {
+                        "Shizuku connected"
+                    }
+                )
+            }
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -114,7 +127,20 @@ class ShizukuSandboxManager(private val context: Context) {
         refreshStatus()
     }
 
-    fun isReady(): Boolean = shellService != null && _status.value.isBound
+    fun isReady(): Boolean {
+        val service = shellService ?: return false
+        val alive = runCatching { service.asBinder()?.isBinderAlive == true }.getOrDefault(false)
+        return alive && _status.value.isBound
+    }
+
+    fun release() {
+        runCatching {
+            Shizuku.removeBinderReceivedListener(binderReceivedListener)
+            Shizuku.removeBinderDeadListener(binderDeadListener)
+            Shizuku.removeRequestPermissionResultListener(permissionListener)
+        }
+        unbindUserService()
+    }
 
     fun refreshStatus() {
         val available = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
@@ -175,10 +201,12 @@ class ShizukuSandboxManager(private val context: Context) {
 
     suspend fun launchComponent(componentName: String): Boolean = withContext(Dispatchers.IO) {
         val service = shellService ?: return@withContext false
-        if (service.virtualDisplayId <= 0) {
-            service.createVirtualDisplay(720, 1280, 320)
-        }
-        runCatching { service.launchComponent(componentName) }.getOrDefault(false)
+        runCatching {
+            if (service.virtualDisplayId <= 0) {
+                service.createVirtualDisplay(displayWidth, displayHeight, 320)
+            }
+            service.launchComponent(componentName)
+        }.getOrDefault(false)
     }
 
     suspend fun captureScreenJpeg(quality: Int = 72): ByteArray? = withContext(Dispatchers.IO) {
@@ -245,8 +273,10 @@ class ShizukuSandboxManager(private val context: Context) {
                     val match = BOUNDS_REGEX.find(bounds)
                     if (match != null) {
                         val (l, t, r, b) = match.destructured
-                        val cx = (((l.toInt() + r.toInt()) / 2f) / 720f * 1000f).toInt().coerceIn(0, 1000)
-                        val cy = (((t.toInt() + b.toInt()) / 2f) / 1280f * 1000f).toInt().coerceIn(0, 1000)
+                        val w = displayWidth.coerceAtLeast(1).toFloat()
+                        val h = displayHeight.coerceAtLeast(1).toFloat()
+                        val cx = (((l.toInt() + r.toInt()) / 2f) / w * 1000f).toInt().coerceIn(0, 1000)
+                        val cy = (((t.toInt() + b.toInt()) / 2f) / h * 1000f).toInt().coerceIn(0, 1000)
                         results.add(UiNodeSummary(label = label.ifBlank { className }, kind = className, x = cx, y = cy, bounds = bounds))
                     }
                 }

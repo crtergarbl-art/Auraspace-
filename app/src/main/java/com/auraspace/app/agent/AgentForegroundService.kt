@@ -61,9 +61,23 @@ class AgentForegroundService : Service() {
                 } else {
                     startForeground(NOTIFICATION_ID, notification)
                 }
+                isForegroundActive = true
             }
         }
         return START_NOT_STICKY
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        // Android 15+ enforces a 6-hour daily timeout for dataSync foreground services.
+        (application as? AuraApplication)?.orchestrator?.stopAllSessions(saveReport = true)
+        isForegroundActive = false
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf(startId)
+    }
+
+    override fun onDestroy() {
+        isForegroundActive = false
+        super.onDestroy()
     }
 
     private fun ensureChannel() {
@@ -132,6 +146,17 @@ class AgentForegroundService : Service() {
         private const val EXTRA_STATUS = "extra_status"
         private const val EXTRA_IS_PAUSED = "extra_is_paused"
 
+        @Volatile
+        private var isForegroundActive: Boolean = false
+
+        fun startOrUpdate(context: Context, target: String, status: String, isPaused: Boolean = false) {
+            if (isForegroundActive) {
+                updateStatus(context, target, status, isPaused)
+            } else {
+                start(context, target, status, isPaused)
+            }
+        }
+
         fun start(context: Context, target: String, status: String, isPaused: Boolean = false) {
             val intent = Intent(context, AgentForegroundService::class.java).apply {
                 action = ACTION_START
@@ -155,10 +180,14 @@ class AgentForegroundService : Service() {
                 putExtra(EXTRA_STATUS, status)
                 putExtra(EXTRA_IS_PAUSED, isPaused)
             }
-            runCatching { context.startService(intent) }
+            val updated = runCatching { context.startService(intent) }.isSuccess
+            if (!updated) {
+                isForegroundActive = false
+            }
         }
 
         fun stop(context: Context) {
+            isForegroundActive = false
             runCatching {
                 context.stopService(Intent(context, AgentForegroundService::class.java))
             }

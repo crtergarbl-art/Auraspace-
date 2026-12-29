@@ -93,6 +93,8 @@ class AgentOrchestrator(
     private val aiClient = AiClient()
     private val unifiedAiAdapter = UnifiedAiAdapter(aiClient)
     private val handles = ConcurrentHashMap<String, ActiveRunHandle>()
+    private val sessionsLock = Any()
+    private val reportsLock = Any()
 
     suspend fun testProviderConnection(profile: AiProfile): ConnectionTestResult =
         unifiedAiAdapter.testConnection(profile)
@@ -1101,6 +1103,7 @@ class AgentOrchestrator(
         handle?.job?.cancel()
         if (handle?.webSandbox != null && handle.webSandbox !== primaryWebSandbox) {
             handle.webSandbox.detachFromHost(context)
+            handle.webSandbox.destroy()
         }
         if (saveReport) {
             updateSession(id) { it.copy(runState = AgentRunState.STOPPED, currentPhase = "Stopped") }
@@ -1257,31 +1260,38 @@ class AgentOrchestrator(
     }
 
     private fun upsertSession(snapshot: AgentUiSnapshot, makeSelected: Boolean) {
-        val current = _sessions.value.toMutableList()
-        val idx = current.indexOfFirst { it.sessionId == snapshot.sessionId }
-        if (idx >= 0) current[idx] = snapshot else current.add(0, snapshot)
-        _sessions.value = current.take(MAX_VISIBLE_SESSIONS)
-        if (makeSelected || _selectedSessionId.value == null) {
-            _selectedSessionId.value = snapshot.sessionId
-            _snapshot.value = snapshot
+        synchronized(sessionsLock) {
+            val current = _sessions.value.toMutableList()
+            val idx = current.indexOfFirst { it.sessionId == snapshot.sessionId }
+            if (idx >= 0) current[idx] = snapshot else current.add(0, snapshot)
+            _sessions.value = current.take(MAX_VISIBLE_SESSIONS)
+            if (makeSelected || _selectedSessionId.value == null) {
+                _selectedSessionId.value = snapshot.sessionId
+                _snapshot.value = snapshot
+            }
         }
     }
 
     private fun updateSession(sessionId: String, transform: (AgentUiSnapshot) -> AgentUiSnapshot) {
-        val current = _sessions.value.toMutableList()
-        val idx = current.indexOfFirst { it.sessionId == sessionId }
-        if (idx < 0) return
-        val updated = transform(current[idx])
-        current[idx] = updated
-        _sessions.value = current
-        if (_selectedSessionId.value == sessionId) {
-            _snapshot.value = updated
+        synchronized(sessionsLock) {
+            val current = _sessions.value.toMutableList()
+            val idx = current.indexOfFirst { it.sessionId == sessionId }
+            if (idx < 0) return
+            val updated = transform(current[idx])
+            current[idx] = updated
+            _sessions.value = current
+            if (_selectedSessionId.value == sessionId) {
+                _snapshot.value = updated
+            }
         }
     }
 
     private fun prependReport(report: SessionReport) {
-        val updated = listOf(report) + _reports.value
-        _reports.value = updated
+        val updated = synchronized(reportsLock) {
+            val next = listOf(report) + _reports.value
+            _reports.value = next
+            next
+        }
         preferences.saveReports(updated)
     }
 
@@ -1289,6 +1299,7 @@ class AgentOrchestrator(
         val handle = handles.remove(sessionId)
         if (handle?.webSandbox != null && handle.webSandbox !== primaryWebSandbox) {
             handle.webSandbox.detachFromHost(context)
+            handle.webSandbox.destroy()
         }
         updateSession(sessionId) { snap ->
             if (snap.runState == AgentRunState.RUNNING || snap.runState == AgentRunState.PAUSED) {
@@ -1301,7 +1312,9 @@ class AgentOrchestrator(
     }
 
     private fun updateForegroundNotification() {
-        val active = _sessions.value.filter { it.runState == AgentRunState.RUNNING || it.runState == AgentRunState.PAUSED }
+        val active = synchronized(sessionsLock) {
+            _sessions.value.filter { it.runState == AgentRunState.RUNNING || it.runState == AgentRunState.PAUSED }
+        }
         if (active.isEmpty()) {
             AgentForegroundService.stop(context)
         } else {
@@ -1309,7 +1322,7 @@ class AgentOrchestrator(
             if (active.size == 1) {
                 val s = active.first()
                 val label = if (s.runState == AgentRunState.PAUSED) "Paused • Step ${s.stepIndex}/${s.maxSteps}" else "Step ${s.stepIndex}/${s.maxSteps} • ${s.sandboxMode.label}"
-                AgentForegroundService.start(
+                AgentForegroundService.startOrUpdate(
                     context,
                     s.activeTarget?.name ?: "Sandbox",
                     label,
@@ -1317,7 +1330,7 @@ class AgentOrchestrator(
                 )
             } else {
                 val statusText = (if (allPaused) "Paused • " else "") + active.joinToString(", ") { it.activeTarget?.name ?: "App" }.take(60)
-                AgentForegroundService.start(
+                AgentForegroundService.startOrUpdate(
                     context,
                     "${active.size} Agents",
                     statusText,

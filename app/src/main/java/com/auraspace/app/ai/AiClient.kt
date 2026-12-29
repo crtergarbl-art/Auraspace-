@@ -114,6 +114,9 @@ class AiClient {
             require(uri.scheme == "http" || uri.scheme == "https") {
                 "AI endpoint must use http:// or https://"
             }
+            if (uri.scheme.equals("http", ignoreCase = true) && !isLocalHost(uri.host.orEmpty())) {
+                throw IllegalStateException("Refusing to send API credentials over unencrypted HTTP to '${uri.host}'. Use https://.")
+            }
             if (localOfflineOnly && !isLocalHost(uri.host.orEmpty())) {
                 throw IllegalStateException("Local/Offline Privacy Mode blocked cloud host '${uri.host}'. Switch to Ollama or On-Device Offline.")
             }
@@ -356,6 +359,9 @@ class AiClient {
             val uri = URI(cleanBaseUrl)
             require(uri.scheme == "http" || uri.scheme == "https") {
                 "Base URL must start with http:// or https://"
+            }
+            if (uri.scheme.equals("http", ignoreCase = true) && !isLocalHost(uri.host.orEmpty())) {
+                throw IllegalStateException("Refusing to send API credentials over unencrypted HTTP to '${uri.host}'. Use https://.")
             }
 
             val shortClient = httpClient.newBuilder()

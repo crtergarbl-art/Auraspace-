@@ -205,7 +205,7 @@ class ScreenshotVaultManager(context: Context) {
         currScaled.recycle()
 
         val diffPercent = (changedPixels.toFloat() / totalPixels.toFloat()) * 100f
-        val diffFile = safeChild(screenshotsDir, "diff_${System.currentTimeMillis()}.jpg")
+        val diffFile = safeChild(screenshotsDir, "diff_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}.jpg")
         FileOutputStream(diffFile).use { out ->
             diffBmp.compress(Bitmap.CompressFormat.JPEG, 78, out)
         }
@@ -271,7 +271,9 @@ class ScreenshotVaultManager(context: Context) {
                 )
             }
         }
-        scaled.recycle()
+        if (scaled !== src) {
+            scaled.recycle()
+        }
         return out
     }
 

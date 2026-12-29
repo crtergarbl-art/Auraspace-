@@ -22,8 +22,11 @@ class UserService() : IAuraShellService.Stub() {
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
     private var handlerThread: HandlerThread? = null
+    @Volatile
     private var displayWidth: Int = 720
+    @Volatile
     private var displayHeight: Int = 1280
+    @Volatile
     private var currentDisplayId: Int = -1
 
     @Keep
@@ -36,6 +39,7 @@ class UserService() : IAuraShellService.Stub() {
         exitProcess(0)
     }
 
+    @Synchronized
     override fun createVirtualDisplay(width: Int, height: Int, densityDpi: Int): Int {
         releaseVirtualDisplay()
         displayWidth = width.coerceIn(360, 1440)
@@ -89,6 +93,7 @@ class UserService() : IAuraShellService.Stub() {
         return currentDisplayId
     }
 
+    @Synchronized
     override fun releaseVirtualDisplay() {
         runCatching { virtualDisplay?.release() }
         virtualDisplay = null
@@ -235,7 +240,8 @@ class UserService() : IAuraShellService.Stub() {
             val buffer = plane.buffer
             val pixelStride = plane.pixelStride
             val rowStride = plane.rowStride
-            val rowPadding = rowStride - pixelStride * image.width
+            if (pixelStride <= 0 || image.width <= 0 || image.height <= 0) return null
+            val rowPadding = (rowStride - pixelStride * image.width).coerceAtLeast(0)
             val rawBitmap = Bitmap.createBitmap(
                 image.width + rowPadding / pixelStride,
                 image.height,
@@ -263,7 +269,7 @@ class UserService() : IAuraShellService.Stub() {
             runCatching {
                 process.inputStream.bufferedReader().use { output.append(it.readText()) }
             }
-        }.apply { start() }
+        }.apply { isDaemon = true; start() }
         val finished = waitForWithTimeout(process, 8_000L)
         if (!finished) {
             destroyProcessSafely(process)
@@ -281,14 +287,22 @@ class UserService() : IAuraShellService.Stub() {
             runCatching {
                 bytes = process.inputStream.use { it.readBytes() }
             }
-        }.apply { start() }
+        }.apply { isDaemon = true; start() }
+        // Drain stderr separately so binary stdout stays clean and stderr pipe never deadlocks.
+        val errThread = Thread {
+            runCatching {
+                process.errorStream.use { it.readBytes() }
+            }
+        }.apply { isDaemon = true; start() }
         val finished = waitForWithTimeout(process, 8_000L)
         if (!finished) {
             destroyProcessSafely(process)
             readerThread.join(250L)
+            errThread.join(100L)
             return null
         }
         readerThread.join(500L)
+        errThread.join(100L)
         val result = bytes
         if (process.exitValue() == 0 && result != null && result.isNotEmpty()) result else null
     }.getOrNull()
