@@ -8,9 +8,11 @@ import com.auraspace.app.ai.ObservationRedactor
 import com.auraspace.app.ai.ToolExecutionResult
 import com.auraspace.app.model.AgentActionType
 import com.auraspace.app.model.AgentDecision
+import com.auraspace.app.model.ExecutionMode
 import com.auraspace.app.model.SandboxMode
 import com.auraspace.app.model.SpaceItem
 import com.auraspace.app.model.SpaceItemType
+import com.auraspace.app.model.TargetSessionContext
 import com.auraspace.app.model.UiNodeSummary
 import com.auraspace.app.sandbox.AuraAccessibilityService
 import com.auraspace.app.sandbox.ShizukuSandboxManager
@@ -35,8 +37,19 @@ internal class AutonomousRunState(
     @Volatile
     var sandboxMode: SandboxMode = initialMode
 
-    val targetStack: MutableList<SpaceItem> = mutableListOf()
+    @Volatile
+    var currentExactUrl: String = initialTarget.target
+
+    @Volatile
+    var currentTabKey: String = initialTarget.id
+
+    var executionMode: ExecutionMode = ExecutionMode.AI_ONLY
+    var controllerId: String = ""
+    var controllerType: String = ""
+
+    val targetStack: MutableList<TargetSessionContext> = mutableListOf()
     val taskNotes: LinkedHashMap<String, String> = LinkedHashMap()
+    val variables: LinkedHashMap<String, String> = LinkedHashMap()
     val taskPlan: MutableList<String> = mutableListOf()
 
     var lastActionSignature: String = ""
@@ -117,19 +130,21 @@ internal object AutonomousToolExecutor {
         mode: SandboxMode,
         web: WebSandboxManager?,
         shizukuSandbox: ShizukuSandboxManager,
-        registeredItemsProvider: () -> List<SpaceItem>
+        registeredItemsProvider: () -> List<SpaceItem>,
+        tabKey: String = target.id,
+        preserveExistingPage: Boolean = false
     ): Pair<Boolean, String> {
         return when (mode) {
             SandboxMode.WEB_SANDBOX -> {
                 val activeWeb = web ?: return false to "Web sandbox unavailable"
                 applyWebPolicy(activeWeb, target, registeredItemsProvider)
                 val urlToLoad = explicitUrl?.takeIf { it.startsWith("http", ignoreCase = true) } ?: target.target
-                val ok = activeWeb.loadUrl(urlToLoad)
-                if (ok) {
+                val res = activeWeb.activateOrSwitchTargetTab(tabKey, urlToLoad, preserveExistingPage)
+                if (res.first) {
                     true to "Loaded ${target.name} ($urlToLoad)"
                 } else {
                     val blocked = activeWeb.lastBlockedNavigation
-                    false to (if (blocked.isNotBlank()) "Blocked navigation: $blocked" else "Failed to load $urlToLoad")
+                    false to (if (blocked.isNotBlank()) "Blocked navigation: $blocked" else "Failed to load $urlToLoad: ${res.second}")
                 }
             }
             SandboxMode.SHIZUKU_VIRTUAL_DISPLAY -> {
@@ -202,6 +217,64 @@ internal object AutonomousToolExecutor {
                 val safeMsg = ObservationRedactor.redactTextForToolLog("fill_field", msg)
                 ToolExecutionResult(ok = ok, status = if (ok) "Filled" else "Failed", message = safeMsg, uiChanged = ok)
             }
+            AgentActionType.UPDATE_TASK_PLAN -> {
+                if (decision.steps.isNotEmpty()) {
+                    runState.taskPlan.clear()
+                    runState.taskPlan.addAll(decision.steps)
+                }
+                ToolExecutionResult(
+                    ok = true,
+                    status = "Plan updated",
+                    message = "Updated task plan (${runState.taskPlan.size} milestones)"
+                )
+            }
+            AgentActionType.SMART_SCROLL -> {
+                when (mode) {
+                    SandboxMode.WEB_SANDBOX -> {
+                        val (ok, msg) = activeWeb.smartScroll(decision.direction, decision.scrollAmountRatio, decision.selector)
+                        ToolExecutionResult(ok = ok, status = if (ok) "Scrolled" else "Failed", message = msg, uiChanged = ok)
+                    }
+                    SandboxMode.SHIZUKU_VIRTUAL_DISPLAY -> {
+                        val dy = (decision.scrollAmountRatio * 400).toInt()
+                        val (sx, sy, ex, ey) = when (decision.direction.lowercase()) {
+                            "up" -> listOf(500f, 300f, 500f, 300f + dy)
+                            else -> listOf(500f, 700f, 500f, (700f - dy).coerceAtLeast(100f))
+                        }
+                        val ok = shizukuSandbox.swipe(sx, sy, ex, ey, 250)
+                        ToolExecutionResult(ok = ok, status = if (ok) "Scrolled" else "Failed", message = "Shizuku smart scroll ${decision.direction}", uiChanged = ok)
+                    }
+                    SandboxMode.ACCESSIBILITY_FOREGROUND -> {
+                        val ok = if (decision.direction.lowercase() == "up") {
+                            AuraAccessibilityService.instance?.performHumanSwipe(500f, 300f, 500f, 700f, 250L) == true
+                        } else {
+                            AuraAccessibilityService.instance?.performHumanSwipe(500f, 700f, 500f, 300f, 250L) == true
+                        }
+                        ToolExecutionResult(ok = ok, status = if (ok) "Scrolled" else "Failed", message = "Accessibility smart scroll ${decision.direction}", uiChanged = ok)
+                    }
+                    else -> ToolExecutionResult(ok = false, status = "Idle", message = "No active sandbox")
+                }
+            }
+            AgentActionType.ELEVATED_ACTION -> {
+                val op = decision.elevatedOp.lowercase().trim().ifBlank { decision.direction.lowercase().trim() }
+                val targetArg = decision.targetUrlOrApp.ifBlank { runState.currentTarget.target }.trim()
+                if (!shizukuSandbox.isReady()) {
+                    ToolExecutionResult(
+                        ok = false,
+                        status = "Shizuku required",
+                        message = "Elevated system action '$op' requires an active, authorized Shizuku binder connection."
+                    )
+                } else {
+                    val ok = shizukuSandbox.executeElevatedAction(op, targetArg)
+                    val msg = when (op) {
+                        "force_stop", "clear_data", "app_info", "open_settings", "install_apk" -> {
+                            if (ok) "Executed elevated action '$op' on '$targetArg' via Shizuku."
+                            else "Shizuku rejected or failed elevated action '$op' on '$targetArg'."
+                        }
+                        else -> "Unsupported elevated action '$op'."
+                    }
+                    ToolExecutionResult(ok = ok, status = if (ok) "Elevated ok" else "Failed", message = msg, uiChanged = ok)
+                }
+            }
             AgentActionType.OPEN_LINK, AgentActionType.SWITCH_APP -> {
                 executeSwitchOrOpenLink(
                     context = context,
@@ -220,22 +293,29 @@ internal object AutonomousToolExecutor {
                         message = "App navigation stack is empty; already on initial app '${runState.currentTarget.name}'."
                     )
                 } else {
-                    val prev = runState.targetStack.removeAt(runState.targetStack.lastIndex)
+                    val prevContext = runState.targetStack.removeAt(runState.targetStack.lastIndex)
+                    val prev = prevContext.item
                     val nextMode = resolveSandboxMode(prev, shizukuSandbox)
                     if (nextMode == SandboxMode.WEB_SANDBOX && runState.webSandbox == null) {
                         runState.webSandbox = primaryWebSandbox
                     }
-                    runState.currentTarget = prev
-                    runState.sandboxMode = nextMode
                     val (ok, msg) = activateTarget(
                         context = context,
                         target = prev,
-                        explicitUrl = null,
+                        explicitUrl = prevContext.exactUrl,
                         mode = nextMode,
                         web = runState.webSandbox ?: primaryWebSandbox,
                         shizukuSandbox = shizukuSandbox,
-                        registeredItemsProvider = registeredItemsProvider
+                        registeredItemsProvider = registeredItemsProvider,
+                        tabKey = prevContext.tabKey,
+                        preserveExistingPage = true
                     )
+                    if (ok) {
+                        runState.currentTarget = prev
+                        runState.sandboxMode = nextMode
+                        runState.currentExactUrl = prevContext.exactUrl
+                        runState.currentTabKey = prevContext.tabKey
+                    }
                     ToolExecutionResult(
                         ok = ok,
                         status = if (ok) "Returned" else "Failed",
@@ -400,15 +480,24 @@ internal object AutonomousToolExecutor {
                 )
             }
             is RouteResolution.MatchedWeb -> {
-                val prev = runState.currentTarget
-                if (prev.id != route.item.id) {
-                    runState.targetStack.add(prev)
+                val prevItem = runState.currentTarget
+                val activeWeb = runState.webSandbox ?: primaryWebSandbox
+                val prevContext = if (runState.sandboxMode == SandboxMode.WEB_SANDBOX) {
+                    activeWeb.captureCurrentTargetContext(
+                        item = prevItem,
+                        fallbackExactUrl = runState.currentExactUrl,
+                        fallbackTabKey = runState.currentTabKey
+                    )
+                } else {
+                    TargetSessionContext(
+                        item = prevItem,
+                        exactUrl = runState.currentExactUrl,
+                        tabKey = runState.currentTabKey
+                    )
                 }
                 if (runState.webSandbox == null) {
                     runState.webSandbox = primaryWebSandbox
                 }
-                runState.currentTarget = route.item
-                runState.sandboxMode = SandboxMode.WEB_SANDBOX
                 val (ok, msg) = activateTarget(
                     context = context,
                     target = route.item,
@@ -416,8 +505,19 @@ internal object AutonomousToolExecutor {
                     mode = SandboxMode.WEB_SANDBOX,
                     web = runState.webSandbox,
                     shizukuSandbox = shizukuSandbox,
-                    registeredItemsProvider = registeredItemsProvider
+                    registeredItemsProvider = registeredItemsProvider,
+                    tabKey = route.item.id,
+                    preserveExistingPage = false
                 )
+                if (ok) {
+                    if (prevItem.id != route.item.id) {
+                        runState.targetStack.add(prevContext)
+                    }
+                    runState.currentTarget = route.item
+                    runState.sandboxMode = SandboxMode.WEB_SANDBOX
+                    runState.currentExactUrl = route.resolvedUrl
+                    runState.currentTabKey = route.item.id
+                }
                 ToolExecutionResult(
                     ok = ok,
                     status = if (ok) "Opened ${route.item.name}" else "Blocked",
@@ -426,13 +526,21 @@ internal object AutonomousToolExecutor {
                 )
             }
             is RouteResolution.MatchedApp -> {
-                val prev = runState.currentTarget
-                if (prev.id != route.item.id) {
-                    runState.targetStack.add(prev)
+                val prevItem = runState.currentTarget
+                val prevContext = if (runState.sandboxMode == SandboxMode.WEB_SANDBOX) {
+                    (runState.webSandbox ?: primaryWebSandbox).captureCurrentTargetContext(
+                        item = prevItem,
+                        fallbackExactUrl = runState.currentExactUrl,
+                        fallbackTabKey = runState.currentTabKey
+                    )
+                } else {
+                    TargetSessionContext(
+                        item = prevItem,
+                        exactUrl = runState.currentExactUrl,
+                        tabKey = runState.currentTabKey
+                    )
                 }
                 val nextMode = resolveSandboxMode(route.item, shizukuSandbox)
-                runState.currentTarget = route.item
-                runState.sandboxMode = nextMode
                 val (ok, msg) = activateTarget(
                     context = context,
                     target = route.item,
@@ -440,8 +548,19 @@ internal object AutonomousToolExecutor {
                     mode = nextMode,
                     web = runState.webSandbox,
                     shizukuSandbox = shizukuSandbox,
-                    registeredItemsProvider = registeredItemsProvider
+                    registeredItemsProvider = registeredItemsProvider,
+                    tabKey = route.item.id,
+                    preserveExistingPage = false
                 )
+                if (ok) {
+                    if (prevItem.id != route.item.id) {
+                        runState.targetStack.add(prevContext)
+                    }
+                    runState.currentTarget = route.item
+                    runState.sandboxMode = nextMode
+                    runState.currentExactUrl = route.launchUrl.orEmpty().ifBlank { route.item.target }
+                    runState.currentTabKey = route.item.id
+                }
                 ToolExecutionResult(
                     ok = ok,
                     status = if (ok) "Switched to ${route.item.name}" else "Failed",

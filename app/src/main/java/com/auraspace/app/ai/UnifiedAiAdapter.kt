@@ -1,6 +1,7 @@
 package com.auraspace.app.ai
 
 import android.util.Log
+import com.auraspace.app.model.AgentActionType
 import com.auraspace.app.model.AgentDecision
 import com.auraspace.app.model.AiProfile
 import com.auraspace.app.model.AiProvider
@@ -227,6 +228,69 @@ class UnifiedAiAdapter(private val aiClient: AiClient = AiClient()) {
             ?: firstFailureSummary
             ?: "All configured AI providers failed. Check your API keys or switch to Built-in Gemini."
         return Result.failure(IllegalStateException(finalMsg, lastError))
+    }
+
+    suspend fun generateTaskPlan(
+        profile: AiProfile,
+        goal: String,
+        targetName: String,
+        registeredSummary: String,
+        uiTree: List<UiNodeSummary>,
+        fallbackProfiles: List<AiProfile> = emptyList(),
+        autoFallbackEnabled: Boolean = true,
+        localOfflineOnly: Boolean = false
+    ): List<String> {
+        val planningPrompt = buildString {
+            appendLine("PLANNING PHASE: Create a concise, milestone-based execution plan (2 to 6 steps) for this task.")
+            appendLine("Goal: $goal")
+            appendLine("Target: $targetName")
+            if (registeredSummary.isNotBlank()) appendLine("Registered Inventory: $registeredSummary")
+            val uiLabels = uiTree.take(12).map { it.label }.filter { it.isNotBlank() }
+            if (uiLabels.isNotEmpty()) appendLine("Visible UI Elements: ${uiLabels.joinToString(", ")}")
+            appendLine("Call the update_task_plan tool with your planned steps, or reply with numbered milestones.")
+        }
+
+        var plannedSteps: List<String> = emptyList()
+
+        val req = UnifiedAiRequest(
+            messages = listOf(UnifiedAiMessage(role = "user", text = planningPrompt)),
+            provider = profile.provider,
+            profile = profile,
+            model = profile.modelId,
+            goal = "Plan: $goal",
+            targetName = targetName,
+            stepIndex = 1,
+            uiTree = uiTree,
+            recentHistory = emptyList(),
+            screenshotJpeg = null,
+            fallbackProfiles = fallbackProfiles,
+            autoFallbackEnabled = autoFallbackEnabled,
+            localOfflineOnly = localOfflineOnly,
+            toolExecutor = { decision ->
+                if (decision.action == AgentActionType.UPDATE_TASK_PLAN && decision.steps.isNotEmpty()) {
+                    plannedSteps = decision.steps
+                    ToolExecutionResult(ok = true, status = "Plan updated", message = "Adopted model plan")
+                } else {
+                    ToolExecutionResult(ok = true, status = "Acknowledged", message = "Planning tool turn")
+                }
+            }
+        )
+
+        val res = runCatching { sendAIRequest(req) }.getOrNull()
+        if (plannedSteps.isNotEmpty()) return plannedSteps
+
+        val modelReply = res?.getOrNull()?.outcome?.modelFinalReply.orEmpty()
+        val textSteps = modelReply.lines()
+            .map { it.trim().replace(Regex("^[0-9]+[.)-]\\s*"), "") }
+            .filter { it.isNotBlank() && !it.startsWith("{") }
+            .take(6)
+        if (textSteps.size >= 2) return textSteps
+
+        return listOf(
+            "Inspect $targetName interface and extract task context",
+            "Perform core actions for: $goal",
+            "Verify outcome on screen and confirm completion"
+        )
     }
 
     suspend fun testConnection(profile: AiProfile): ConnectionTestResult {

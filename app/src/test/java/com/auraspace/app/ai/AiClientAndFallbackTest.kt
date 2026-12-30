@@ -301,4 +301,46 @@ class AiClientAndFallbackTest {
         assertEquals("or_2", result.answeredByProfile.id)
         assertEquals(AgentActionType.DONE, result.outcome.decision.action)
     }
+
+    @Test
+    fun `gemini rest testProviderConnection raises maxOutputTokens and skips thought parts`() = runTest {
+        val capturedBodies = CopyOnWriteArrayList<JSONObject>()
+        val port = startMockServer { _, body ->
+            capturedBodies.add(JSONObject(body))
+            val resp = JSONObject().put(
+                "candidates",
+                JSONArray().put(
+                    JSONObject().put(
+                        "content",
+                        JSONObject()
+                            .put("role", "model")
+                            .put(
+                                "parts",
+                                JSONArray()
+                                    .put(JSONObject().put("thought", true).put("text", "internal reasoning"))
+                                    .put(JSONObject().put("text", "OK"))
+                            )
+                    )
+                )
+            )
+            200 to resp.toString()
+        }
+
+        val client = AiClient()
+        val profile = AiProfile(
+            id = "gem_ping",
+            name = "Google AI Studio Ping",
+            provider = AiProvider.GEMINI,
+            baseUrl = "http://127.0.0.1:$port/v1beta",
+            modelId = "gemini-3.8-flash",
+            apiKey = "test-gemini-key"
+        )
+
+        val res = client.testProviderConnection(profile)
+        assertTrue(res.ok)
+        assertTrue(res.message.contains("OK"))
+        assertEquals(1, capturedBodies.size)
+        val maxTokens = capturedBodies[0].getJSONObject("generationConfig").getInt("maxOutputTokens")
+        assertTrue("maxOutputTokens must be >= 256 for thinking models, got $maxTokens", maxTokens >= 256)
+    }
 }

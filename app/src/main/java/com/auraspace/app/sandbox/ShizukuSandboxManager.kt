@@ -259,6 +259,11 @@ class ShizukuSandboxManager(private val context: Context) {
         runCatching { shellService?.injectKeyEvent(keyCode) ?: false }.getOrDefault(false)
     }
 
+    suspend fun executeElevatedAction(op: String, target: String): Boolean = withContext(Dispatchers.IO) {
+        val service = shellService ?: return@withContext false
+        runCatching { service.executeElevatedAction(op, target) }.getOrDefault(false)
+    }
+
     suspend fun extractVisiblePageText(maxChars: Int = 2400): Pair<String, String> = withContext(Dispatchers.IO) {
         val nodes = dumpUiNodes()
         val text = nodes.map { it.label }

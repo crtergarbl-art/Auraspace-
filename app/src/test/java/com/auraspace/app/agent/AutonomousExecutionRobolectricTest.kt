@@ -104,7 +104,7 @@ class AutonomousExecutionRobolectricTest {
         )
         assertTrue(switchRes.ok)
         assertEquals("app_b", runState.currentTarget.id)
-        assertEquals(listOf("app_a"), runState.targetStack.map { it.id })
+        assertEquals(listOf("app_a"), runState.targetStack.map { it.item.id })
 
         // 4. Verify checkpoint persistence stores stack, notes, and plan
         val cp = ActiveSessionCheckpoint(
@@ -120,7 +120,7 @@ class AutonomousExecutionRobolectricTest {
             recentHistory = listOf("step1", "step2"),
             tokensUsed = 1200,
             costUsd = 0.01f,
-            appStackIds = runState.targetStack.map { it.id },
+            appStackIds = runState.targetStack.map { it.item.id },
             taskNotes = runState.taskNotes.toMap(),
             taskPlan = runState.taskPlan.toList()
         )

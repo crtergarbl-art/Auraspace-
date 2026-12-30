@@ -123,8 +123,10 @@ object ApplicationRouter {
             registeredItems.filterTo(this) { it.type == SpaceItemType.WEB_APP }
         }
         return webTargets.any { item ->
-            val regHost = canonicalHost(runCatching { URI(item.target).host.orEmpty() }.getOrDefault(""))
-            hostsBelongTogether(host, regHost)
+            val itemUri = runCatching { URI(item.target) }.getOrNull() ?: return@any false
+            val regHost = canonicalHost(itemUri.host.orEmpty())
+            val portOk = if (itemUri.port > 0) effectivePort(uri) == effectivePort(itemUri) else true
+            portOk && hostsBelongTogether(host, regHost)
         }
     }
 
@@ -132,6 +134,7 @@ object ApplicationRouter {
         val uri = runCatching { URI(url) }.getOrNull() ?: return null
         val candidateHost = canonicalHost(uri.host.orEmpty())
         if (candidateHost.isEmpty()) return null
+        val candidatePort = effectivePort(uri)
         val candidatePath = uri.path.orEmpty().trimEnd('/')
 
         return registeredItems
@@ -140,6 +143,10 @@ object ApplicationRouter {
                 val itemUri = runCatching { URI(item.target) }.getOrNull() ?: return@mapNotNull null
                 val itemHost = canonicalHost(itemUri.host.orEmpty())
                 if (itemHost.isEmpty()) return@mapNotNull null
+                val itemPort = effectivePort(itemUri)
+                if (itemUri.port > 0 && candidatePort != itemPort) {
+                    return@mapNotNull null
+                }
                 val itemPath = itemUri.path.orEmpty().trimEnd('/')
 
                 val hostScore = when {
@@ -148,12 +155,13 @@ object ApplicationRouter {
                     else -> 0
                 }
                 if (hostScore == 0) return@mapNotNull null
+                val portBonus = if (candidatePort == itemPort) 50 else 0
                 val pathBonus = if (itemPath.isNotEmpty() && candidatePath.startsWith(itemPath)) {
                     100 + itemPath.length
                 } else {
                     0
                 }
-                item to (hostScore + pathBonus)
+                item to (hostScore + portBonus + pathBonus)
             }
             .maxByOrNull { it.second }
             ?.first
@@ -245,6 +253,15 @@ object ApplicationRouter {
                 h.startsWith("mobile.") -> h = h.removePrefix("mobile.")
                 else -> return h
             }
+        }
+    }
+
+    private fun effectivePort(uri: URI): Int {
+        if (uri.port > 0) return uri.port
+        return when (uri.scheme?.lowercase()) {
+            "http" -> 80
+            "https" -> 443
+            else -> -1
         }
     }
 

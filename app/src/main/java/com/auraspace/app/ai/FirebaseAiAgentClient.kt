@@ -97,27 +97,50 @@ class FirebaseAiAgentClient {
     suspend fun testConnection(profile: AiProfile): ConnectionTestResult {
         val started = System.currentTimeMillis()
         val (resolvedModel, level) = resolvePrimaryModelAndLevel(profile.modelId)
-        return try {
+        var usedModel = resolvedModel
+
+        suspend fun ping(modelName: String, thinkingLevel: ThinkingLevel?, timeoutMs: Long): String {
             val pingModel = Firebase.ai.generativeModel(
-                modelName = resolvedModel,
+                modelName = modelName,
                 generationConfig = generationConfig {
-                    maxOutputTokens = 32
-                    if (level != null) {
+                    maxOutputTokens = 512
+                    if (thinkingLevel != null) {
                         thinkingConfig = thinkingConfig {
-                            thinkingLevel = level
+                            this.thinkingLevel = thinkingLevel
                         }
                     }
                 }
             )
-            val reply = withTimeout(15_000L) {
+            val reply = withTimeout(timeoutMs) {
                 pingModel.generateContent("Reply with OK.")
             }
+            return reply.text.orEmpty().trim()
+        }
+
+        return try {
+            val text = try {
+                ping(resolvedModel, level, 15_000L)
+            } catch (e: TimeoutCancellationException) {
+                currentCoroutineContext().ensureActive()
+                if (resolvedModel != FALLBACK_MODEL_ID) {
+                    usedModel = FALLBACK_MODEL_ID
+                    ping(FALLBACK_MODEL_ID, ThinkingLevel.MINIMAL, 20_000L)
+                } else {
+                    throw e
+                }
+            } catch (e: Exception) {
+                if (resolvedModel != FALLBACK_MODEL_ID && isTransientAiFailure(e)) {
+                    usedModel = FALLBACK_MODEL_ID
+                    ping(FALLBACK_MODEL_ID, ThinkingLevel.MINIMAL, 20_000L)
+                } else {
+                    throw e
+                }
+            }
             val elapsed = System.currentTimeMillis() - started
-            val text = reply.text.orEmpty().trim()
             ConnectionTestResult(
                 ok = true,
                 providerName = profile.provider.displayName,
-                modelId = resolvedModel,
+                modelId = usedModel,
                 latencyMs = elapsed,
                 message = "Connected (${elapsed}ms)${if (text.isNotBlank()) " • ${text.take(24)}" else ""}"
             )
@@ -126,7 +149,7 @@ class FirebaseAiAgentClient {
                 ConnectionTestResult(
                     ok = false,
                     providerName = profile.provider.displayName,
-                    modelId = resolvedModel,
+                    modelId = usedModel,
                     latencyMs = System.currentTimeMillis() - started,
                     message = "Timed out after 15s"
                 )
@@ -138,7 +161,7 @@ class FirebaseAiAgentClient {
             ConnectionTestResult(
                 ok = false,
                 providerName = profile.provider.displayName,
-                modelId = resolvedModel,
+                modelId = usedModel,
                 latencyMs = System.currentTimeMillis() - started,
                 message = UnifiedAiAdapter.classifyHumanError(profile, e)
             )
@@ -202,6 +225,7 @@ class FirebaseAiAgentClient {
             var lastDecision: AgentDecision? = null
             var lastExecutionResult: ToolExecutionResult? = null
             val traces = mutableListOf<ToolCallTrace>()
+            var activeTimeoutMs = if (useLiteOnly) FALLBACK_TIMEOUT_MS else PRIMARY_TIMEOUT_MS
 
             val firstResponse = try {
                 if (useLiteOnly) {
@@ -211,8 +235,9 @@ class FirebaseAiAgentClient {
                     }
                 } else {
                     runWithFallback(primaryModel, fallbackModel) { model ->
-                        val timeout = if (model === primaryModel) PRIMARY_TIMEOUT_MS else FALLBACK_TIMEOUT_MS
-                        withTimeout(timeout) {
+                        val isFallback = model === fallbackModel
+                        activeTimeoutMs = if (isFallback) FALLBACK_TIMEOUT_MS else PRIMARY_TIMEOUT_MS
+                        withTimeout(activeTimeoutMs) {
                             val chat = model.startChat()
                             Pair(chat, chat.sendMessage(initialPrompt))
                         }
@@ -373,7 +398,7 @@ class FirebaseAiAgentClient {
                 )
 
                 response = try {
-                    withTimeout(PRIMARY_TIMEOUT_MS) {
+                    withTimeout(activeTimeoutMs) {
                         chat.sendMessage(functionResponseContent)
                     }
                 } catch (e: CancellationException) {

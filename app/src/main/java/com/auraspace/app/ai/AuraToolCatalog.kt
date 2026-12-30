@@ -410,9 +410,78 @@ object AuraToolCatalog {
             isMutatingScreenAction = false
         ),
         AuraToolSpec(
+            name = "update_task_plan",
+            description = "Update the active multi-step task execution plan, milestone list, and current progress step.",
+            params = listOf(
+                ToolParamSpec(
+                    name = "steps",
+                    type = ParamType.STRING,
+                    description = "Planned sub-task steps (comma-separated or JSON array string).",
+                    required = true
+                ),
+                ToolParamSpec(
+                    name = "currentStepIndex",
+                    type = ParamType.INTEGER,
+                    description = "0-based index of the currently active planned step.",
+                    required = false
+                ),
+                thoughtParam
+            ),
+            isMutatingScreenAction = false
+        ),
+        AuraToolSpec(
+            name = "smart_scroll",
+            description = "Scroll intelligently based on container scroll metrics rather than blind fixed distances.",
+            params = listOf(
+                ToolParamSpec(
+                    name = "direction",
+                    type = ParamType.STRING,
+                    description = "Direction to scroll: down, up, right, left, top, bottom.",
+                    required = true,
+                    enumValues = listOf("down", "up", "right", "left", "top", "bottom")
+                ),
+                ToolParamSpec(
+                    name = "amountRatio",
+                    type = ParamType.NUMBER,
+                    description = "Fraction of visible viewport to scroll (0.1 to 1.0, default 0.75).",
+                    required = false
+                ),
+                selectorParam,
+                thoughtParam
+            )
+        ),
+        AuraToolSpec(
+            name = "elevated_action",
+            description = "Perform elevated system-level or app-management actions via Shizuku (force_stop, open_settings, app_info, clear_data, install_apk).",
+            params = listOf(
+                ToolParamSpec(
+                    name = "op",
+                    type = ParamType.STRING,
+                    description = "Elevated operation to perform.",
+                    required = true,
+                    enumValues = listOf("force_stop", "open_settings", "app_info", "clear_data", "install_apk")
+                ),
+                ToolParamSpec(
+                    name = "targetPackage",
+                    type = ParamType.STRING,
+                    description = "Target Android package name for the elevated action.",
+                    required = false
+                ),
+                thoughtParam
+            )
+        ),
+        AuraToolSpec(
             name = "done",
             description = "Mark the task complete ONLY after verifying the final state on screen.",
-            params = listOf(thoughtParam),
+            params = listOf(
+                ToolParamSpec(
+                    name = "success",
+                    type = ParamType.BOOLEAN,
+                    description = "True if task goal was verified as completed, false if aborted or failed.",
+                    required = false
+                ),
+                thoughtParam
+            ),
             isMutatingScreenAction = false
         )
     )
@@ -430,6 +499,7 @@ object AuraToolCatalog {
             AgentActionType.WAIT_FOR_CONTENT,
             AgentActionType.VERIFY_STATE,
             AgentActionType.RECORD_TASK_NOTE,
+            AgentActionType.UPDATE_TASK_PLAN,
             AgentActionType.CAPTURE_MOMENT,
             AgentActionType.REPORT_BUG,
             AgentActionType.DONE -> false
@@ -617,12 +687,27 @@ object AuraToolCatalog {
         val urlOrTarget = safeArgs.optString("url", "")
             .ifBlank { safeArgs.optString("target", "") }
             .ifBlank { safeArgs.optString("targetUrlOrApp", "") }
+            .ifBlank { safeArgs.optString("targetPackage", "") }
             .trim()
         val noteVal = safeArgs.optString("value", "")
         val resolvedText = safeArgs.optString("text", "").ifBlank { noteVal }
         val resolvedDirection = safeArgs.optString("direction", "")
             .ifBlank { safeArgs.optString("action", "") }
             .trim()
+
+        val rawSteps = safeArgs.opt("steps")
+        val parsedSteps = when (rawSteps) {
+            is JSONArray -> List(rawSteps.length()) { rawSteps.optString(it) }.filter { it.isNotBlank() }
+            is String -> if (rawSteps.startsWith("[")) {
+                runCatching {
+                    val arr = JSONArray(rawSteps)
+                    List(arr.length()) { arr.optString(it) }.filter { it.isNotBlank() }
+                }.getOrDefault(rawSteps.split(",").map { it.trim() }.filter { it.isNotEmpty() })
+            } else {
+                rawSteps.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+            }
+            else -> emptyList()
+        }
 
         return AgentDecision(
             thought = safeArgs.optString("thought", "").trim(),
@@ -644,7 +729,12 @@ object AuraToolCatalog {
             submit = safeArgs.optBooleanSafe("submit", false),
             noteKey = safeArgs.optString("key", "").trim(),
             expectedText = safeArgs.optString("expectedText", "").trim(),
-            tabIndex = safeArgs.optIntSafe("tabIndex", -1)
+            tabIndex = safeArgs.optIntSafe("tabIndex", -1),
+            completionSuccess = safeArgs.optBooleanSafe("success", true),
+            steps = parsedSteps,
+            currentStepIndex = safeArgs.optIntSafe("currentStepIndex", -1),
+            scrollAmountRatio = safeArgs.optFloatSafe("amountRatio", 0.75f).coerceIn(0.1f, 1.0f),
+            elevatedOp = safeArgs.optString("op", "").trim()
         )
     }
 
@@ -753,5 +843,42 @@ object AuraToolCatalog {
             is Number -> raw.toInt() != 0
             else -> default
         }
+    }
+
+    fun buildMachineReadableDocsJson(): JSONObject = JSONObject().apply {
+        put("engine", "AuraSpace AI Autonomous Controller Engine")
+        put("version", "1.0.0")
+        put(
+            "protocols",
+            JSONArray()
+                .put(JSONObject().put("name", "MCP").put("versions", JSONArray().put("2025-03-26").put("2024-11-05")).put("transport", "HTTP POST /mcp & SSE GET /mcp"))
+                .put(JSONObject().put("name", "REST").put("prefix", "/api/v1").put("format", "JSON"))
+                .put(JSONObject().put("name", "WebSocket").put("endpoint", "/ws").put("standard", "RFC 6455"))
+        )
+        put("tools", buildMcpToolsPayload())
+        put(
+            "endpoints",
+            JSONArray()
+                .put(JSONObject().put("method", "GET").put("path", "/api/v1/status").put("desc", "Execution state & active snapshot"))
+                .put(JSONObject().put("method", "GET").put("path", "/api/v1/apps").put("desc", "List all registered applications and websites"))
+                .put(JSONObject().put("method", "GET").put("path", "/api/v1/workflows").put("desc", "List deterministic and hybrid workflows"))
+                .put(JSONObject().put("method", "POST").put("path", "/api/v1/workflows").put("desc", "Create or update workflow"))
+                .put(JSONObject().put("method", "POST").put("path", "/api/v1/workflows/run").put("desc", "Trigger workflow immediately"))
+                .put(JSONObject().put("method", "GET").put("path", "/api/v1/queue").put("desc", "List persistent task queue"))
+                .put(JSONObject().put("method", "POST").put("path", "/api/v1/queue").put("desc", "Enqueue task"))
+                .put(JSONObject().put("method", "POST").put("path", "/api/v1/commands").put("desc", "Execute individual tool command"))
+                .put(JSONObject().put("method", "POST").put("path", "/api/v1/lease").put("desc", "Acquire controller lease for coordinated access"))
+                .put(JSONObject().put("method", "DELETE").put("path", "/api/v1/lease").put("desc", "Release controller lease"))
+                .put(JSONObject().put("method", "POST").put("path", "/api/v1/events").put("desc", "Dispatch external event to trigger workflows"))
+                .put(JSONObject().put("method", "GET").put("path", "/api/v1/docs").put("desc", "Machine-readable schemas"))
+        )
+        put(
+            "errors",
+            JSONObject()
+                .put("UNAUTHORIZED", "Missing or invalid Bearer token")
+                .put("RATE_LIMITED", "HTTP 429: Too many failed auth attempts")
+                .put("LEASE_CONFLICT", "Controller lease held by another controller")
+                .put("UNREGISTERED_TARGET", "Target app or website is not in registered inventory")
+        )
     }
 }

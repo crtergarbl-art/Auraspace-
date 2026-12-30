@@ -22,6 +22,8 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import com.auraspace.app.ai.ObservationRedactor
+import com.auraspace.app.model.SpaceItem
+import com.auraspace.app.model.TargetSessionContext
 import com.auraspace.app.model.UiNodeSummary
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -32,6 +34,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -96,6 +99,7 @@ class WebSandboxManager(appContext: Context) {
     private var webView: WebView? = null
 
     private val managedTabs = mutableListOf<WebView>()
+    private val targetTabs = mutableMapOf<String, WebView>()
     private var activeTabIdx = 0
 
     @Volatile
@@ -140,6 +144,141 @@ class WebSandboxManager(appContext: Context) {
     fun clearNavigationDiagnostics() {
         lastBlockedNavigation = ""
         lastHttpErrorCode = null
+    }
+
+    suspend fun activateOrSwitchTargetTab(
+        targetKey: String,
+        url: String,
+        preserveExistingPage: Boolean = false
+    ): Pair<Boolean, String> = withContext(Dispatchers.Main.immediate) {
+        val existingView = targetTabs[targetKey]
+        if (existingView != null) {
+            webView = existingView
+            val currentWebUrl = existingView.url.orEmpty()
+            _currentUrl.value = currentWebUrl
+            _pageTitle.value = existingView.title.orEmpty()
+            updateNavState(existingView)
+            if (!preserveExistingPage && url.isNotBlank() && url != currentWebUrl) {
+                existingView.loadUrl(url)
+                _currentUrl.value = url
+            }
+            return@withContext true to "Switched to tab $targetKey"
+        }
+        val created = createConfiguredWebView()
+        targetTabs[targetKey] = created
+        if (!managedTabs.contains(created)) managedTabs.add(created)
+        webView = created
+        val cleanUrl = url.ifBlank { "about:blank" }
+        created.loadUrl(cleanUrl)
+        _currentUrl.value = cleanUrl
+        updateNavState(created)
+        return@withContext true to "Created and loaded tab $targetKey ($cleanUrl)"
+    }
+
+    suspend fun captureCurrentTargetContext(
+        item: SpaceItem,
+        fallbackExactUrl: String = item.target,
+        fallbackTabKey: String = item.id
+    ): TargetSessionContext = withContext(Dispatchers.Main.immediate) {
+        val view = webView
+        val liveUrl = view?.url.orEmpty().takeUnless { it.isBlank() || it == "about:blank" }
+        val currentExact = liveUrl ?: fallbackExactUrl.ifBlank { item.target }
+        val sx = view?.scrollX ?: 0
+        val sy = view?.scrollY ?: 0
+        TargetSessionContext(
+            item = item,
+            exactUrl = currentExact,
+            tabKey = fallbackTabKey.ifBlank { item.id },
+            scrollX = sx,
+            scrollY = sy
+        )
+    }
+
+    suspend fun smartScroll(
+        direction: String,
+        amountRatio: Float = 0.75f,
+        selector: String = ""
+    ): Pair<Boolean, String> = withContext(Dispatchers.Main.immediate) {
+        val view = webView ?: return@withContext false to "WebView not initialized"
+        val ratio = amountRatio.coerceIn(0.1f, 1.0f)
+        val dir = direction.lowercase().trim()
+        val quotedDir = JSONObject.quote(dir)
+        val quotedSelector = JSONObject.quote(selector.trim())
+        val js = """
+            (function() {
+                var sel = $quotedSelector;
+                var dir = $quotedDir;
+                var rootEl = document.scrollingElement || document.documentElement || document.body;
+                var el = rootEl;
+                if (sel) {
+                    try {
+                        var candidate = document.querySelector(sel);
+                        if (candidate) el = candidate;
+                    } catch (e) {}
+                }
+                var isRoot = (el === rootEl || el === document.body || el === document.documentElement);
+                var viewH = isRoot ? (window.innerHeight || el.clientHeight || 800) : (el.clientHeight || window.innerHeight || 800);
+                var viewW = isRoot ? (window.innerWidth || el.clientWidth || 400) : (el.clientWidth || window.innerWidth || 400);
+                var scrollH = el.scrollHeight || viewH;
+                var scrollW = el.scrollWidth || viewW;
+                var curY = isRoot ? (window.scrollY || el.scrollTop || 0) : (el.scrollTop || 0);
+                var curX = isRoot ? (window.scrollX || el.scrollLeft || 0) : (el.scrollLeft || 0);
+                var dy = Math.round(viewH * $ratio);
+                var dx = Math.round(viewW * $ratio);
+                var targetY = curY;
+                var targetX = curX;
+                if (dir === 'down') targetY = Math.min(Math.max(0, scrollH - viewH), curY + dy);
+                else if (dir === 'up') targetY = Math.max(0, curY - dy);
+                else if (dir === 'top') targetY = 0;
+                else if (dir === 'bottom') targetY = Math.max(0, scrollH - viewH);
+                else if (dir === 'right') targetX = Math.min(Math.max(0, scrollW - viewW), curX + dx);
+                else if (dir === 'left') targetX = Math.max(0, curX - dx);
+                if (isRoot) {
+                    window.scrollTo({ top: targetY, left: targetX, behavior: 'instant' });
+                } else if (typeof el.scrollTo === 'function') {
+                    el.scrollTo({ top: targetY, left: targetX, behavior: 'instant' });
+                } else {
+                    el.scrollTop = targetY;
+                    el.scrollLeft = targetX;
+                }
+                var afterY = isRoot ? (window.scrollY || el.scrollTop || 0) : (el.scrollTop || 0);
+                var afterX = isRoot ? (window.scrollX || el.scrollLeft || 0) : (el.scrollLeft || 0);
+                return JSON.stringify({
+                    beforeY: curY,
+                    afterY: afterY,
+                    beforeX: curX,
+                    afterX: afterX,
+                    scrollHeight: scrollH,
+                    scrollWidth: scrollW,
+                    clientHeight: viewH,
+                    clientWidth: viewW,
+                    moved: Math.abs(afterY - curY) > 5 || Math.abs(afterX - curX) > 5,
+                    canScrollMoreDown: (afterY + viewH) < (scrollH - 10),
+                    canScrollMoreUp: afterY > 10
+                });
+            })();
+        """.trimIndent()
+
+        val raw = evaluateJs(view, js)
+        val parsed = runCatching {
+            val unquoted = if (raw != null && raw.startsWith("\"")) {
+                JSONObject("{\"v\":$raw}").getString("v")
+            } else {
+                raw.orEmpty()
+            }
+            JSONObject(unquoted)
+        }.getOrNull()
+        if (parsed != null) {
+            val moved = parsed.optBoolean("moved", false)
+            val afterY = parsed.optInt("afterY", 0)
+            val afterX = parsed.optInt("afterX", 0)
+            val scrollH = parsed.optInt("scrollHeight", 0)
+            val moreDown = parsed.optBoolean("canScrollMoreDown", false)
+            val moreUp = parsed.optBoolean("canScrollMoreUp", false)
+            val pos = if (dir == "left" || dir == "right") "${afterX}px (x)" else "${afterY}px / ${scrollH}px"
+            return@withContext true to "Scrolled $dir to $pos (moved=$moved, moreDown=$moreDown, moreUp=$moreUp)"
+        }
+        return@withContext true to "Scrolled $dir"
     }
 
     @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
@@ -438,6 +577,7 @@ class WebSandboxManager(appContext: Context) {
             runCatching { CookieManager.getInstance().flush() }
             val allViews = if (managedTabs.isNotEmpty()) managedTabs.toList() else listOfNotNull(webView)
             managedTabs.clear()
+            targetTabs.clear()
             webView = null
             for (view in allViews) {
                 (view.parent as? ViewGroup)?.removeView(view)
@@ -1243,12 +1383,17 @@ class WebSandboxManager(appContext: Context) {
         }
     }
 
-    private suspend fun evaluateJs(view: WebView, script: String): String? =
-        suspendCancellableCoroutine { cont ->
-            view.evaluateJavascript(script) { value ->
-                if (cont.isActive) cont.resume(value)
+    private suspend fun evaluateJs(view: WebView, script: String): String? = withContext(Dispatchers.Default) {
+        withTimeoutOrNull(800L) {
+            suspendCancellableCoroutine<String?> { cont ->
+                mainHandler.post {
+                    view.evaluateJavascript(script) { value ->
+                        if (cont.isActive) cont.resume(value)
+                    }
+                }
             }
         }
+    }
 
     companion object {
         const val OFFSCREEN_WIDTH = 720

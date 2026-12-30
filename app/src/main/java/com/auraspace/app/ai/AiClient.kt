@@ -402,7 +402,7 @@ class AiClient {
                                     .put("parts", JSONArray().put(JSONObject().put("text", "Reply with OK.")))
                             )
                         )
-                        put("generationConfig", JSONObject().put("maxOutputTokens", 16))
+                        put("generationConfig", JSONObject().put("maxOutputTokens", 256))
                     }
                     val req = Request.Builder()
                         .url(url)
@@ -415,14 +415,23 @@ class AiClient {
                         if (!resp.isSuccessful) {
                             throw AiHttpException(resp.code, profile.provider.displayName, "HTTP ${resp.code}: ${extractErrorMessage(raw)}")
                         }
-                        JSONObject(raw).optJSONArray("candidates")
+                        val parts = JSONObject(raw).optJSONArray("candidates")
                             ?.optJSONObject(0)
                             ?.optJSONObject("content")
                             ?.optJSONArray("parts")
-                            ?.optJSONObject(0)
-                            ?.optString("text")
-                            .orEmpty()
-                            .trim()
+                        val visibleText = buildString {
+                            if (parts != null) {
+                                for (i in 0 until parts.length()) {
+                                    val p = parts.optJSONObject(i) ?: continue
+                                    if (!p.optBoolean("thought", false) && p.has("text")) {
+                                        append(p.optString("text"))
+                                    }
+                                }
+                            }
+                        }.trim()
+                        visibleText.ifBlank {
+                            parts?.optJSONObject(0)?.optString("text").orEmpty().trim()
+                        }
                     }
                 }
                 profile.provider == AiProvider.ANTHROPIC -> {

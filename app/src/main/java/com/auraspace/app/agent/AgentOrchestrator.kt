@@ -1,6 +1,8 @@
 package com.auraspace.app.agent
 
 import android.content.Context
+import android.util.Base64
+import android.view.KeyEvent
 import com.auraspace.app.ai.AiClient
 import com.auraspace.app.ai.AuraToolCatalog
 import com.auraspace.app.ai.ConnectionTestResult
@@ -9,20 +11,29 @@ import com.auraspace.app.ai.ToolExecutionResult
 import com.auraspace.app.ai.UnifiedAiAdapter
 import com.auraspace.app.ai.UnifiedAiMessage
 import com.auraspace.app.ai.UnifiedAiRequest
+import com.auraspace.app.automation.AiRecoveryResult
+import com.auraspace.app.automation.BotWorkflowEngine
 import com.auraspace.app.data.CaptureDecision
 import com.auraspace.app.data.ScreenshotVaultManager
 import com.auraspace.app.data.SpacePreferences
+import com.auraspace.app.mcp.ControllerBridgeDelegate
 import com.auraspace.app.mcp.LocalMcpServer
-import com.auraspace.app.mcp.McpBridgeDelegate
 import com.auraspace.app.model.ActiveSessionCheckpoint
 import com.auraspace.app.model.AgentActionType
 import com.auraspace.app.model.AgentDecision
 import com.auraspace.app.model.AgentRunState
 import com.auraspace.app.model.AgentStepLog
 import com.auraspace.app.model.AiProfile
+import com.auraspace.app.model.AiProvider
+import com.auraspace.app.model.BotWorkflow
 import com.auraspace.app.model.BugFinding
 import com.auraspace.app.model.BugSeverity
+import com.auraspace.app.model.ControllerType
 import com.auraspace.app.model.EngineSettings
+import com.auraspace.app.model.ExecutionBudget
+import com.auraspace.app.model.ExecutionMode
+import com.auraspace.app.model.QueuedTask
+import com.auraspace.app.model.QueuedTaskStatus
 import com.auraspace.app.model.RecordedAction
 import com.auraspace.app.model.RegressionCheckResult
 import com.auraspace.app.model.ReplayScript
@@ -30,6 +41,7 @@ import com.auraspace.app.model.SandboxMode
 import com.auraspace.app.model.SessionReport
 import com.auraspace.app.model.SpaceItem
 import com.auraspace.app.model.SpaceItemType
+import com.auraspace.app.model.TargetSessionContext
 import com.auraspace.app.model.TrajectoryMemory
 import com.auraspace.app.model.UiNodeSummary
 import com.auraspace.app.model.VisualBaseline
@@ -82,7 +94,12 @@ data class AgentUiSnapshot(
     val appStackNames: List<String> = emptyList(),
     val taskNotes: Map<String, String> = emptyMap(),
     val currentUrlOrPackage: String = "",
-    val lastVerifiedSummary: String = ""
+    val lastVerifiedSummary: String = "",
+    val goalAchieved: Boolean = false,
+    val actionSuccessCount: Int = 0,
+    val executionMode: ExecutionMode = ExecutionMode.AI_ONLY,
+    val controllerId: String = "local_ui",
+    val controllerType: String = "UI_USER"
 )
 
 private class ActiveRunHandle(
@@ -90,7 +107,9 @@ private class ActiveRunHandle(
     val runState: AutonomousRunState,
     @Volatile var isPaused: Boolean = false,
     @Volatile var job: Job? = null,
-    val pendingSteeringHints: ConcurrentLinkedQueue<String> = ConcurrentLinkedQueue()
+    val pendingSteeringHints: ConcurrentLinkedQueue<String> = ConcurrentLinkedQueue(),
+    val budget: ExecutionBudget = ExecutionBudget(),
+    val queuedTaskId: String = ""
 )
 
 class AgentOrchestrator(
@@ -99,13 +118,23 @@ class AgentOrchestrator(
     val screenshotVault: ScreenshotVaultManager,
     private val primaryWebSandbox: WebSandboxManager,
     private val shizukuSandbox: ShizukuSandboxManager
-) : McpBridgeDelegate {
+) : ControllerBridgeDelegate {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val aiClient = AiClient()
     private val unifiedAiAdapter = UnifiedAiAdapter(aiClient)
     private val handles = ConcurrentHashMap<String, ActiveRunHandle>()
     private val sessionsLock = Any()
     private val reportsLock = Any()
+
+    val coordinator = ControllerCoordinator()
+    private val botEngine = BotWorkflowEngine(
+        context = context,
+        primaryWebSandbox = primaryWebSandbox,
+        shizukuSandbox = shizukuSandbox,
+        registeredItemsProvider = { preferences.loadSpaceItems() }
+    )
+    private val eventSinks = ConcurrentHashMap<String, (JSONObject) -> Unit>()
+    private var queueSchedulerJob: Job? = null
 
     @Volatile
     private var mcpServer: LocalMcpServer? = null
@@ -149,6 +178,68 @@ class AgentOrchestrator(
                 screenshotVault.purgeExpired(_settings.value)
             }
         }
+        queueSchedulerJob = scope.launch {
+            while (isActive) {
+                delay(1_000L)
+                processTaskQueue()
+            }
+        }
+    }
+
+    fun shutdown() {
+        stopAllSessions(saveReport = false)
+        queueSchedulerJob?.cancel()
+        mcpServer?.stop()
+        mcpServer = null
+        eventSinks.clear()
+        runCatching { shizukuSandbox.unbindUserService() }
+    }
+
+    private fun processTaskQueue() {
+        if (handles.values.any { it.job?.isActive == true }) return
+        val queue = preferences.loadTaskQueue()
+        val now = System.currentTimeMillis()
+        val nextTask = queue.firstOrNull { it.status == QueuedTaskStatus.QUEUED && it.scheduledAtMs <= now }
+            ?: return
+        val items = preferences.loadSpaceItems()
+        val route = ApplicationRouter.resolveTarget(nextTask.targetQuery, items, context.packageManager)
+        val matched = when (route) {
+            is RouteResolution.MatchedWeb -> route.item
+            is RouteResolution.MatchedApp -> route.item
+            is RouteResolution.BlockedUnregistered -> {
+                val updated = queue.map { if (it.id == nextTask.id) it.copy(status = QueuedTaskStatus.FAILED, resultSummary = route.reason) else it }
+                preferences.saveTaskQueue(updated)
+                return
+            }
+        }
+        val workflow = if (nextTask.workflowId.isNotBlank()) {
+            preferences.loadWorkflows().firstOrNull { it.id == nextTask.workflowId }
+        } else null
+        val profiles = preferences.loadProfiles()
+        val profile = preferences.getSelectedProfileId()?.let { id -> profiles.firstOrNull { it.id == id } }
+            ?: profiles.firstOrNull()
+            ?: AiProfile(id = "default_gemini", name = "Gemini", provider = AiProvider.GEMINI)
+
+        val updated = queue.map { if (it.id == nextTask.id) it.copy(status = QueuedTaskStatus.RUNNING) else it }
+        preferences.saveTaskQueue(updated)
+
+        val sid = startSessionInternal(
+            target = matched,
+            profile = profile,
+            goal = nextTask.goal.ifBlank { workflow?.name ?: "Execute task ${nextTask.id}" },
+            budget = nextTask.budget,
+            workflow = workflow,
+            initialVariables = nextTask.variables,
+            executionMode = nextTask.mode,
+            controllerId = nextTask.controllerId,
+            controllerType = nextTask.controllerType.name,
+            queuedTaskId = nextTask.id,
+            runInParallel = false
+        )
+        val finalQueue = preferences.loadTaskQueue().map {
+            if (it.id == nextTask.id) it.copy(sessionId = sid) else it
+        }
+        preferences.saveTaskQueue(finalQueue)
     }
 
     fun getMcpToken(): String = preferences.getOrCreateMcpToken()
@@ -168,7 +259,8 @@ class AgentOrchestrator(
         val server = LocalMcpServer(
             port = desiredPort,
             expectedToken = getMcpToken(),
-            delegate = this
+            delegate = this,
+            remoteAccessEnabled = engineSettings.mcpRemoteAccessEnabled
         )
         if (server.start()) {
             mcpServer = server
@@ -184,7 +276,9 @@ class AgentOrchestrator(
             visualRegressionThresholdPercent = next.visualRegressionThresholdPercent.coerceIn(0.5f, 50f),
             maxTokenBudgetPerSession = next.maxTokenBudgetPerSession.coerceIn(2_000, 500_000),
             maxCostBudgetUsd = next.maxCostBudgetUsd.coerceIn(0.05f, 25f),
-            mcpPort = next.mcpPort.coerceIn(1024, 65535)
+            mcpPort = next.mcpPort.coerceIn(1024, 65535),
+            defaultMaxSteps = next.defaultMaxSteps.coerceIn(3, 1000),
+            maxSessionDurationSeconds = next.maxSessionDurationSeconds.coerceIn(10, 7200)
         )
         _settings.value = clamped
         preferences.saveEngineSettings(clamped)
@@ -204,10 +298,10 @@ class AgentOrchestrator(
         AgentForegroundService.stop(context)
     }
 
-    fun resumeFromCheckpoint(profileOverride: AiProfile? = null) {
-        val cp = _savedCheckpoint.value ?: return
+    fun resumeFromCheckpoint(profileOverride: AiProfile? = null): String? {
+        val cp = _savedCheckpoint.value ?: preferences.loadCheckpoint() ?: return null
         val profiles = preferences.loadProfiles()
-        val profile = profileOverride ?: profiles.firstOrNull { it.id == cp.profileId } ?: profiles.firstOrNull() ?: return
+        val profile = profileOverride ?: profiles.firstOrNull { it.id == cp.profileId } ?: profiles.firstOrNull() ?: return null
         val target = SpaceItem(
             id = cp.targetId,
             name = cp.targetName,
@@ -215,19 +309,37 @@ class AgentOrchestrator(
             target = cp.targetAddress,
             componentName = cp.componentName
         )
+        val restoredStackEntries = cp.appStackEntries
         val restoredStackIds = cp.appStackIds
         val restoredNotes = cp.taskNotes
         val restoredPlan = cp.taskPlan
+        val restoredUrl = cp.exactUrl
+        val restoredTab = cp.tabKey
+        val restoredVariables = cp.variables
+        val restoredStepIdx = cp.nextStepIndex
+        val restoredTokens = cp.tokensUsed
+        val restoredCost = cp.costUsd
+        val restoredDurationMs = cp.elapsedDurationMs
+        val restoredHistory = cp.recentHistory
         dismissCheckpoint()
-        startSessionInternal(
+        return startSessionInternal(
             target = target,
             profile = profile,
             goal = cp.goal,
             maxSteps = cp.maxSteps,
             runInParallel = false,
             initialStackIds = restoredStackIds,
+            initialStackEntries = restoredStackEntries,
             initialNotes = restoredNotes,
-            initialPlan = restoredPlan
+            initialPlan = restoredPlan,
+            initialExactUrl = restoredUrl,
+            initialTabKey = restoredTab,
+            initialVariables = restoredVariables,
+            initialStepIndex = restoredStepIdx,
+            initialTokens = restoredTokens,
+            initialCost = restoredCost,
+            initialDurationMs = restoredDurationMs,
+            initialHistory = restoredHistory
         )
     }
 
@@ -249,13 +361,15 @@ class AgentOrchestrator(
         target: SpaceItem,
         profile: AiProfile,
         goal: String,
-        maxSteps: Int = 25,
+        maxSteps: Int = _settings.value.defaultMaxSteps,
+        budget: ExecutionBudget? = null,
         runInParallel: Boolean = false
     ): String = startSessionInternal(
         target = target,
         profile = profile,
         goal = goal,
         maxSteps = maxSteps,
+        budget = budget,
         runInParallel = runInParallel
     )
 
@@ -263,11 +377,26 @@ class AgentOrchestrator(
         target: SpaceItem,
         profile: AiProfile,
         goal: String,
-        maxSteps: Int = 25,
+        maxSteps: Int = _settings.value.defaultMaxSteps,
+        budget: ExecutionBudget? = null,
+        workflow: BotWorkflow? = null,
+        initialVariables: Map<String, String> = emptyMap(),
+        executionMode: ExecutionMode = workflow?.mode ?: ExecutionMode.AI_ONLY,
+        controllerId: String = "local_ui",
+        controllerType: String = "UI_USER",
+        queuedTaskId: String = "",
         runInParallel: Boolean = false,
         initialStackIds: List<String> = emptyList(),
+        initialStackEntries: List<TargetSessionContext> = emptyList(),
         initialNotes: Map<String, String> = emptyMap(),
-        initialPlan: List<String> = emptyList()
+        initialPlan: List<String> = emptyList(),
+        initialExactUrl: String = "",
+        initialTabKey: String = "",
+        initialStepIndex: Int = 0,
+        initialTokens: Int = 0,
+        initialCost: Float = 0f,
+        initialDurationMs: Long = 0L,
+        initialHistory: List<String> = emptyList()
     ): String {
         val mode = resolveSandboxMode(target)
         val existingPhysical = handles.values.any {
@@ -294,548 +423,613 @@ class AgentOrchestrator(
             "Inspect ${target.name}, navigate registered targets as needed, complete the workflow, and verify results."
         }
 
+        val effectiveBudget = budget ?: workflow?.budget ?: ExecutionBudget(
+            maxSteps = maxSteps.coerceIn(1, 1000),
+            maxDurationSeconds = _settings.value.maxSessionDurationSeconds.coerceIn(10, 7200),
+            maxTokens = _settings.value.maxTokenBudgetPerSession.coerceIn(1000, 1_000_000),
+            maxCostUsd = _settings.value.maxCostBudgetUsd.coerceIn(0.01f, 50f)
+        )
+
         val runState = AutonomousRunState(
             initialTarget = target,
             initialMode = mode,
             webSandbox = sessionWebSandbox
         ).apply {
-            val registeredById = preferences.loadSpaceItems().associateBy { it.id }
-            initialStackIds.mapNotNullTo(targetStack) { registeredById[it] }
-            taskNotes.putAll(initialNotes)
-            taskPlan.addAll(
-                initialPlan.ifEmpty { AutonomousToolExecutor.buildInitialPlan(target, cleanGoal) }
-            )
+            currentExactUrl = initialExactUrl.ifBlank { target.target }
+            currentTabKey = initialTabKey.ifBlank { target.id }
+            this.executionMode = executionMode
+            this.controllerId = controllerId
+            this.controllerType = controllerType
         }
+        if (initialStackEntries.isNotEmpty()) {
+            runState.targetStack.addAll(initialStackEntries)
+        } else if (initialStackIds.isNotEmpty()) {
+            val registered = preferences.loadSpaceItems()
+            initialStackIds.mapNotNull { id -> registered.firstOrNull { it.id == id } }.forEach { item ->
+                runState.targetStack.add(
+                    TargetSessionContext(
+                        item = item,
+                        exactUrl = item.target,
+                        tabKey = item.id
+                    )
+                )
+            }
+        }
+        runState.taskNotes.putAll(initialNotes)
+        runState.taskPlan.addAll(initialPlan)
+        runState.variables.putAll(initialVariables)
 
-        val handle = ActiveRunHandle(sessionId = sessionId, runState = runState)
-        handles[sessionId] = handle
-
-        val initial = AgentUiSnapshot(
+        val initialSnapshot = AgentUiSnapshot(
             sessionId = sessionId,
             runState = AgentRunState.RUNNING,
             sandboxMode = mode,
             activeTarget = target,
             activeProfileName = profile.name,
-            stepIndex = 0,
-            maxSteps = maxSteps.coerceIn(3, 60),
-            currentPhase = "Initializing ${mode.label}...",
+            stepIndex = initialStepIndex,
+            maxSteps = effectiveBudget.maxSteps,
+            currentPhase = "Initializing...",
             taskPlan = runState.taskPlan.toList(),
-            appStackNames = runState.targetStack.map { it.name },
+            appStackNames = runState.targetStack.map { it.item.name },
             taskNotes = runState.taskNotes.toMap(),
-            currentUrlOrPackage = target.target
+            currentUrlOrPackage = runState.currentExactUrl,
+            tokensUsed = initialTokens,
+            costUsd = initialCost,
+            executionMode = executionMode,
+            controllerId = controllerId,
+            controllerType = controllerType
         )
-        upsertSession(initial, makeSelected = true)
-        updateForegroundNotification()
+        upsertSession(initialSnapshot, makeSelected = true)
 
-        handle.job = scope.launch {
-            runAgentLoop(handle, profile, cleanGoal, maxSteps.coerceIn(3, 60))
-        }
-        return sessionId
-    }
-
-    fun replayScript(script: ReplayScript): String {
-        val target = SpaceItem(
-            id = script.targetId.ifBlank { script.id },
-            name = script.targetName,
-            type = script.targetType,
-            target = script.targetAddress,
-            componentName = script.componentName
+        val handle = ActiveRunHandle(
+            sessionId = sessionId,
+            runState = runState,
+            budget = effectiveBudget,
+            queuedTaskId = queuedTaskId
         )
-        val mode = resolveSandboxMode(target)
-        val sessionId = "replay_${UUID.randomUUID().toString().take(8)}"
-        val sessionWeb = if (mode == SandboxMode.WEB_SANDBOX) primaryWebSandbox else null
-        val runState = AutonomousRunState(target, mode, sessionWeb)
-        val handle = ActiveRunHandle(sessionId = sessionId, runState = runState)
         handles[sessionId] = handle
 
-        val initial = AgentUiSnapshot(
-            sessionId = sessionId,
-            runState = AgentRunState.RUNNING,
-            sandboxMode = SandboxMode.REPLAY_ENGINE,
-            activeTarget = target,
-            activeProfileName = "Replay: ${script.name}",
-            stepIndex = 0,
-            maxSteps = script.actions.size,
-            currentPhase = "Replaying ${script.name} (0 tokens)...",
-            currentUrlOrPackage = target.target
-        )
-        upsertSession(initial, makeSelected = true)
         updateForegroundNotification()
 
-        handle.job = scope.launch {
-            val startedAt = System.currentTimeMillis()
-            val logs = mutableListOf<AgentStepLog>()
-            var outcome = "Replay completed"
-            try {
-                AutonomousToolExecutor.activateTarget(
-                    context = context,
-                    target = target,
-                    explicitUrl = null,
-                    mode = mode,
-                    web = sessionWeb,
-                    shizukuSandbox = shizukuSandbox,
-                    registeredItemsProvider = { preferences.loadSpaceItems() }
+        val job = scope.launch {
+            if (workflow != null && (executionMode == ExecutionMode.BOT_ONLY || executionMode == ExecutionMode.HYBRID_BOT_AI)) {
+                runWorkflowSessionLoop(
+                    sessionId = sessionId,
+                    handle = handle,
+                    workflow = workflow,
+                    budget = effectiveBudget,
+                    profile = profile,
+                    initialVariables = initialVariables,
+                    initialStepIndex = initialStepIndex,
+                    initialTokens = initialTokens,
+                    initialCost = initialCost
                 )
-
-                script.actions.forEachIndexed { idx, rec ->
-                    val step = idx + 1
-                    while (handle.isPaused && isActive) {
-                        updateSession(sessionId) { it.copy(runState = AgentRunState.PAUSED, currentPhase = "Replay paused") }
-                        delay(250L)
-                    }
-                    if (!isActive) return@launch
-
-                    val decision = AgentDecision(
-                        thought = rec.note.ifBlank { "Replayed step $step" },
-                        action = rec.action,
-                        x = rec.x,
-                        y = rec.y,
-                        x2 = rec.x2,
-                        y2 = rec.y2,
-                        text = rec.text,
-                        durationMs = rec.durationMs
-                    )
-                    updateSession(sessionId) {
-                        it.copy(
-                            runState = AgentRunState.RUNNING,
-                            stepIndex = step,
-                            currentPhase = "Replaying ${rec.action.name}...",
-                            lastReticleX = if (rec.action in POINTER_ACTIONS) rec.x else null,
-                            lastReticleY = if (rec.action in POINTER_ACTIONS) rec.y else null
-                        )
-                    }
-                    val status = AutonomousToolExecutor.executeLegacyGesture(
-                        mode = mode,
-                        activeWeb = sessionWeb ?: primaryWebSandbox,
-                        shizukuSandbox = shizukuSandbox,
-                        decision = decision
-                    )
-                    val log = AgentStepLog(
-                        stepIndex = step,
-                        action = rec.action,
-                        thought = decision.thought,
-                        targetInfo = formatTargetInfo(mode, decision),
-                        status = status
-                    )
-                    logs.add(0, log)
-                    updateSession(sessionId) { it.copy(logs = logs.toList()) }
-                    delay(rec.delayAfterMs.coerceIn(200L, 4000L))
-                }
-
-                updateSession(sessionId) {
-                    it.copy(runState = AgentRunState.COMPLETED, currentPhase = "Replay completed")
-                }
-            } catch (e: Exception) {
-                outcome = "Replay stopped: ${e.message ?: "cancelled"}"
-            } finally {
-                val report = SessionReport(
-                    targetName = target.name,
-                    targetType = target.type,
-                    goal = "Replay script: ${script.name}",
-                    profileName = "Script Replay",
-                    modelId = "0-token-replay",
-                    sandboxMode = SandboxMode.REPLAY_ENGINE,
-                    startedAtMs = startedAt,
-                    endedAtMs = System.currentTimeMillis(),
-                    outcome = outcome,
-                    tokensSavedEstimate = script.actions.size * 1200,
-                    bugs = emptyList(),
-                    steps = logs.toList().reversed(),
-                    recordedActions = script.actions
+            } else {
+                runAgentLoop(
+                    sessionId = sessionId,
+                    handle = handle,
+                    profile = profile,
+                    cleanGoal = cleanGoal,
+                    maxSteps = effectiveBudget.maxSteps,
+                    budget = effectiveBudget,
+                    initialStepIndex = initialStepIndex,
+                    initialTokens = initialTokens,
+                    initialCost = initialCost,
+                    initialDurationMs = initialDurationMs,
+                    initialHistory = initialHistory
                 )
-                prependReport(report)
-                finishHandle(sessionId)
             }
         }
+        handle.job = job
         return sessionId
     }
 
-    private suspend fun runAgentLoop(
+    private suspend fun runWorkflowSessionLoop(
+        sessionId: String,
         handle: ActiveRunHandle,
+        workflow: BotWorkflow,
+        budget: ExecutionBudget,
         profile: AiProfile,
-        cleanGoal: String,
-        maxSteps: Int
+        initialVariables: Map<String, String>,
+        initialStepIndex: Int,
+        initialTokens: Int,
+        initialCost: Float
     ) {
-        val sessionId = handle.sessionId
         val runState = handle.runState
         val startedAt = System.currentTimeMillis()
+        var currentTokens = initialTokens
+        var currentCost = initialCost
+        var currentSteps = initialStepIndex
+        var actionSuccessCount = 0
         val logs = mutableListOf<AgentStepLog>()
-        val bugs = mutableListOf<BugFinding>()
-        val recorded = mutableListOf<RecordedAction>()
-        val recentHistory = mutableListOf<String>()
-        var outcome = "Stopped"
-        var shotsCaptured = 0
-        var shotsSkipped = 0
-        var lastShotPath = ""
-        var lastRegressionDiff: Float? = null
-        var consecutiveNoProgress = 0
-        var forceNextExactScreenshot = false
+
+        if (runState.sandboxMode == SandboxMode.WEB_SANDBOX) {
+            val activeWeb = runState.webSandbox ?: primaryWebSandbox
+            AutonomousToolExecutor.applyWebPolicy(activeWeb, runState.currentTarget) { preferences.loadSpaceItems() }
+            activeWeb.activateOrSwitchTargetTab(runState.currentTarget.id, runState.currentExactUrl, preserveExistingPage = false)
+        }
 
         try {
-            val initialMode = runState.sandboxMode
-            if (initialMode == SandboxMode.ACCESSIBILITY_FOREGROUND && AuraAccessibilityService.instance == null) {
-                outcome = "Enable AuraSpace Accessibility Service or bind Shizuku first."
-                updateSession(sessionId) {
-                    it.copy(runState = AgentRunState.ERROR, currentPhase = "Accessibility required", lastError = outcome)
-                }
-                return
-            }
-
-            AutonomousToolExecutor.activateTarget(
-                context = context,
-                target = runState.currentTarget,
-                explicitUrl = null,
-                mode = initialMode,
-                web = runState.webSandbox,
-                shizukuSandbox = shizukuSandbox,
-                registeredItemsProvider = { preferences.loadSpaceItems() }
-            )
-
-            for (step in 1..maxSteps) {
-                while (handle.isPaused && coroutineContext.isActive) {
+            val outcome = botEngine.executeWorkflow(
+                workflow = workflow,
+                runState = runState,
+                budget = budget,
+                startedAtMs = startedAt,
+                initialVariables = initialVariables,
+                isPausedProvider = { handle.isPaused },
+                onPausedWait = {
+                    updateSession(sessionId) { it.copy(runState = AgentRunState.PAUSED, currentPhase = "Paused") }
+                },
+                onBudgetDynamicUpdate = { handle.budget },
+                onStepLogged = { stepLog, stepIdx, tok, cost ->
+                    logs.add(0, stepLog)
+                    currentSteps = stepIdx
+                    currentTokens = tok
+                    currentCost = cost
+                    if (!stepLog.status.startsWith("Failed")) {
+                        actionSuccessCount++
+                    }
                     updateSession(sessionId) {
                         it.copy(
-                            runState = AgentRunState.PAUSED,
-                            currentPhase = runState.securityPauseReason ?: "Paused — Manual takeover active"
+                            stepIndex = stepIdx,
+                            logs = logs.toList(),
+                            latestThought = stepLog.thought,
+                            tokensUsed = tok,
+                            costUsd = cost,
+                            taskNotes = runState.taskNotes.toMap(),
+                            currentUrlOrPackage = runState.currentExactUrl,
+                            actionSuccessCount = actionSuccessCount
                         )
                     }
-                    delay(280L)
-                }
-                if (!coroutineContext.isActive) break
-                runState.securityPauseReason = null
-
-                val currentSettings = _settings.value
-                val activeTarget = runState.currentTarget
-                val mode = runState.sandboxMode
-                val sessionWeb = runState.webSandbox
-
-                if (mode == SandboxMode.WEB_SANDBOX) {
-                    AutonomousToolExecutor.applyWebPolicy(sessionWeb, activeTarget) {
-                        preferences.loadSpaceItems()
-                    }
-                }
-
-                updateSession(sessionId) {
-                    it.copy(
-                        runState = AgentRunState.RUNNING,
-                        sandboxMode = mode,
-                        activeTarget = activeTarget,
-                        stepIndex = step,
-                        currentPhase = "Observing ${activeTarget.name}...",
-                        appStackNames = runState.targetStack.map { s -> s.name },
+                    broadcastSessionEvent(sessionId, "step", JSONObject().put("step", stepIdx).put("status", stepLog.status))
+                },
+                onCheckpointSave = { nextStepIdx, tok, cost ->
+                    val cp = ActiveSessionCheckpoint(
+                        targetId = runState.currentTarget.id,
+                        targetName = runState.currentTarget.name,
+                        targetType = runState.currentTarget.type,
+                        targetAddress = runState.currentTarget.target,
+                        componentName = runState.currentTarget.componentName,
+                        profileId = profile.id,
+                        goal = workflow.name,
+                        nextStepIndex = nextStepIdx,
+                        maxSteps = budget.maxSteps,
+                        recentHistory = logs.take(6).map { "${it.action.name} — ${it.thought.take(60)}" },
+                        tokensUsed = tok,
+                        costUsd = cost,
+                        exactUrl = runState.currentExactUrl,
+                        tabKey = runState.currentTabKey,
+                        appStackIds = runState.targetStack.map { it.item.id },
+                        appStackEntries = runState.targetStack.toList(),
+                        variables = runState.variables.toMap(),
                         taskNotes = runState.taskNotes.toMap(),
                         taskPlan = runState.taskPlan.toList()
                     )
-                }
-                updateForegroundNotification()
-
-                val uiNodes = readUiTree(mode, sessionWeb)
-                var screenshotBytes: ByteArray? = null
-                var screenshotNote = ""
-                var usedScreenshot = false
-
-                if ((profile.visionEnabled && profile.provider != com.auraspace.app.model.AiProvider.OFFLINE_HEURISTIC) ||
-                    (profile.visionEnabled && forceNextExactScreenshot)
-                ) {
-                    val decision = screenshotVault.evaluateAndCapture(
-                        agentKey = sessionId,
-                        settings = currentSettings,
-                        forceExactMoment = forceNextExactScreenshot,
-                        captureFn = { rawCaptureBytes(mode, sessionWeb) }
-                    )
-                    forceNextExactScreenshot = false
-                    when (decision) {
-                        is CaptureDecision.Captured -> {
-                            screenshotBytes = decision.bytes
-                            lastShotPath = decision.filePath
-                            shotsCaptured++
-                            usedScreenshot = true
-                            screenshotNote = "Fresh screenshot captured (${"%.1f".format(decision.diffPercent)}% change)."
-
-                            val baseline = _baselines.value.firstOrNull { it.targetId == activeTarget.id }
-                            if (baseline != null && decision.isFirstForAgent) {
-                                screenshotVault.compareWithBaseline(baseline.imagePath, decision.bytes)?.let { (diff, diffPath) ->
-                                    lastRegressionDiff = diff
-                                    val exceeded = diff >= currentSettings.visualRegressionThresholdPercent
-                                    _lastRegressionResult.value = RegressionCheckResult(
-                                        baselineId = baseline.id,
-                                        targetName = activeTarget.name,
-                                        baselineLabel = baseline.label,
-                                        diffPercent = diff,
-                                        exceededThreshold = exceeded,
-                                        diffImagePath = diffPath
-                                    )
-                                    if (exceeded) {
-                                        bugs.add(
-                                            0,
-                                            BugFinding(
-                                                stepIndex = step,
-                                                severity = BugSeverity.HIGH,
-                                                summary = "Visual regression ${"%.1f".format(diff)}% vs baseline \"${baseline.label}\"",
-                                                detail = "Exceeded threshold (${currentSettings.visualRegressionThresholdPercent}%). Diff image generated.",
-                                                screenshotPath = diffPath,
-                                                stepsToReproduce = recentHistory.takeLast(3)
-                                            )
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                        is CaptureDecision.SkippedUnchanged -> {
-                            shotsSkipped++
-                            screenshotNote = "Skipped image: screen unchanged (${"%.1f".format(decision.diffPercent)}% diff). Use UI tree."
-                        }
-                        is CaptureDecision.SkippedRateLimit -> {
-                            shotsSkipped++
-                            screenshotNote = "Rate limit (${currentSettings.maxScreenshotsPerMinute}/min) reached; next in ${decision.retryInSeconds}s."
-                        }
-                        CaptureDecision.Failed -> {
-                            screenshotNote = "Screenshot unavailable; rely on UI tree."
-                        }
-                    }
-                } else if (!profile.visionEnabled) {
-                    screenshotNote = "Vision disabled — operate via UI tree/DOM."
-                }
-
-                val foregroundPkg = if (mode == SandboxMode.ACCESSIBILITY_FOREGROUND) {
-                    AuraAccessibilityService.instance?.getActivePackageName().orEmpty()
-                } else {
-                    ""
-                }
-                if (mode == SandboxMode.ACCESSIBILITY_FOREGROUND &&
-                    step == 1 &&
-                    foregroundPkg == context.packageName &&
-                    activeTarget.target.isNotBlank()
-                ) {
-                    AutonomousToolExecutor.launchAppOnDefaultDisplay(context, activeTarget.target)
-                    delay(1100L)
-                }
-
-                val currentAddress = when (mode) {
-                    SandboxMode.WEB_SANDBOX -> (sessionWeb ?: primaryWebSandbox).currentUrl.value.ifBlank { activeTarget.target }
-                    SandboxMode.ACCESSIBILITY_FOREGROUND -> foregroundPkg.ifBlank { activeTarget.target }
-                    else -> activeTarget.target
-                }
-
-                val registeredSummary = preferences.loadSpaceItems()
-                    .take(12)
-                    .joinToString(", ") { "${it.name} (${if (it.type == SpaceItemType.WEB_APP) "web" else "app"}:${it.target.take(40)})" }
-
-                val workflowContext = buildString {
-                    appendLine("Active Address: $currentAddress")
-                    if (registeredSummary.isNotBlank()) appendLine("Registered Apps/Sites: $registeredSummary")
-                    if (runState.targetStack.isNotEmpty()) {
-                        appendLine("Return App Stack: ${runState.targetStack.joinToString(" -> ") { it.name }}")
-                    }
-                    if (runState.taskNotes.isNotEmpty()) {
-                        val notesJoined = runState.taskNotes.entries.joinToString("; ") { "${it.key}=${it.value.take(80)}" }
-                        appendLine("Saved Task Notes: $notesJoined")
-                    }
-                    if (runState.lastVerifiedSummary.isNotBlank()) {
-                        appendLine("Last Verified: ${runState.lastVerifiedSummary}")
-                    }
-                    if (mode == SandboxMode.WEB_SANDBOX) {
-                        val activeWeb = sessionWeb ?: primaryWebSandbox
-                        val dlg = activeWeb.getPendingDialogSummary()
-                        if (dlg.isNotBlank()) appendLine("Pending JS Dialog: $dlg")
-                        if (activeWeb.lastBlockedNavigation.isNotBlank()) {
-                            appendLine("Last Blocked Unregistered Nav: ${activeWeb.lastBlockedNavigation}")
-                        }
-                    }
-                }.trim()
-
-                val drainedHints = mutableListOf<String>()
-                while (true) {
-                    val hint = handle.pendingSteeringHints.poll() ?: break
-                    drainedHints.add(hint)
-                }
-                val steeringNote = if (drainedHints.isNotEmpty()) {
-                    val joined = drainedHints.joinToString(" | ")
-                    recentHistory.add("USER STEERING: $joined")
-                    logs.add(
-                        0,
-                        AgentStepLog(
-                            stepIndex = step,
-                            action = AgentActionType.WAIT,
-                            thought = "Applied steering: $joined",
-                            targetInfo = "User",
-                            status = "Steered"
-                        )
-                    )
-                    "URGENT USER STEERING (follow this right now): $joined."
-                } else {
-                    ""
-                }
-
-                val activeSecrets = listOf(profile.apiKey, profile.accountId).filter { it.isNotBlank() }
-                val safeUiNodes = ObservationRedactor.sanitizeUiNodes(uiNodes, activeSecrets)
-                val enrichedNote = ObservationRedactor.redact(
-                    listOf(steeringNote, workflowContext, screenshotNote)
-                        .filter { it.isNotBlank() }
-                        .joinToString("\n"),
-                    activeSecrets
-                )
-
-                val beforeUiSig = safeUiNodes.take(20).joinToString("|") { "${it.kind}:${it.label}:${it.x},${it.y}" }.hashCode()
-                val fewShotHints = rememberTrajectoriesFor(activeTarget.name)
-
-                updateSession(sessionId) {
-                    it.copy(
-                        currentPhase = "Thinking (${activeTarget.name})...",
-                        screenshotsCaptured = shotsCaptured,
-                        screenshotsSkipped = shotsSkipped,
-                        tokensSavedEstimate = shotsSkipped * 1000,
-                        lastScreenshotPath = lastShotPath,
-                        lastRegressionDiff = lastRegressionDiff,
-                        liveElements = safeUiNodes.take(40),
-                        logs = logs.toList(),
-                        bugs = bugs.toList(),
-                        pendingSteeringCount = handle.pendingSteeringHints.size,
-                        currentUrlOrPackage = currentAddress
-                    )
-                }
-
-                var executedStatusFromTool = ""
-                var executedUiChanged = false
-                var toolBugReported = false
-                var toolQueuedCaptureMoment = false
-                var stepHasRecovery = false
-                val extraBugSummaries = mutableListOf<String>()
-
-                val unifiedResult = unifiedAiAdapter.sendAIRequest(
-                    UnifiedAiRequest(
-                        messages = listOf(UnifiedAiMessage(role = "user", text = cleanGoal)),
+                    _savedCheckpoint.value = cp
+                    preferences.saveCheckpoint(cp)
+                },
+                onAiRecovery = { goalPrompt, failureReason, _ ->
+                    val uiTree = readUiTree(runState.sandboxMode, runState.webSandbox)
+                    var stepsConsumed = 0
+                    var recovered = false
+                    var recoverySummary = ""
+                    val shotBytes = if (profile.visionEnabled) rawCaptureBytes(runState.sandboxMode, runState.webSandbox) else null
+                    val aiReq = UnifiedAiRequest(
+                        messages = listOf(
+                            UnifiedAiMessage(
+                                role = "user",
+                                text = "RECOVERY: $goalPrompt (reason: $failureReason)"
+                            )
+                        ),
                         provider = profile.provider,
                         profile = profile,
                         model = profile.modelId,
-                        goal = cleanGoal,
-                        targetName = activeTarget.name,
-                        stepIndex = step,
-                        uiTree = safeUiNodes,
-                        recentHistory = recentHistory.map { ObservationRedactor.redact(it, activeSecrets) },
-                        screenshotJpeg = screenshotBytes,
-                        screenshotNote = enrichedNote,
-                        fewShotHints = fewShotHints,
-                        fallbackProfiles = preferences.loadProfiles(),
-                        autoFallbackEnabled = currentSettings.autoFallbackEnabled,
-                        localOfflineOnly = currentSettings.localOfflineOnly,
-                        toolExecutor = { toolDecision ->
-                            executeToolWithVerification(
-                                sessionId = sessionId,
-                                handle = handle,
-                                step = step,
-                                beforeUiSig = beforeUiSig,
-                                toolDecision = toolDecision,
-                                recentHistory = recentHistory,
-                                currentSettings = currentSettings,
-                                bugs = bugs,
-                                extraBugSummaries = extraBugSummaries,
-                                onShotCaptured = { path -> lastShotPath = path; shotsCaptured++ },
-                                onBugReported = { toolBugReported = true },
-                                onCaptureMomentQueued = { forceNextExactScreenshot = true; toolQueuedCaptureMoment = true },
-                                onExecuted = { status, changed ->
-                                    executedStatusFromTool = status
-                                    executedUiChanged = changed
+                        goal = "RECOVERY: $goalPrompt. Reason: $failureReason",
+                        targetName = runState.currentTarget.name,
+                        stepIndex = currentSteps + 1,
+                        uiTree = uiTree,
+                        recentHistory = logs.take(5).map { "${it.action.name}: ${it.status}" },
+                        screenshotJpeg = shotBytes,
+                        autoFallbackEnabled = _settings.value.autoFallbackEnabled,
+                        localOfflineOnly = _settings.value.localOfflineOnly,
+                        toolExecutor = { dec ->
+                            stepsConsumed++
+                            if (dec.action == AgentActionType.DONE) {
+                                recovered = dec.completionSuccess
+                                recoverySummary = dec.thought.ifBlank { "Recovered via AI" }
+                                ToolExecutionResult(ok = dec.completionSuccess, status = if (dec.completionSuccess) "Done" else "Failed", message = recoverySummary)
+                            } else {
+                                val r = AutonomousToolExecutor.executeSemanticOrGestureTool(
+                                    context = context,
+                                    runState = runState,
+                                    decision = dec,
+                                    primaryWebSandbox = primaryWebSandbox,
+                                    shizukuSandbox = shizukuSandbox,
+                                    registeredItemsProvider = { preferences.loadSpaceItems() }
+                                )
+                                if (r.ok) {
+                                    recovered = true
+                                    recoverySummary = r.message
                                 }
-                            )
+                                r
+                            }
                         }
                     )
-                )
+                    val sendRes = unifiedAiAdapter.sendAIRequest(aiReq)
+                    val response = sendRes.getOrNull()
+                    if (response != null) {
+                        val dec = response.outcome.decision
+                        if (stepsConsumed == 0) {
+                            stepsConsumed = 1
+                            if (dec.action == AgentActionType.DONE) {
+                                recovered = dec.completionSuccess
+                                recoverySummary = dec.thought.ifBlank { "Recovered via AI" }
+                            } else {
+                                val r = AutonomousToolExecutor.executeSemanticOrGestureTool(
+                                    context = context,
+                                    runState = runState,
+                                    decision = dec,
+                                    primaryWebSandbox = primaryWebSandbox,
+                                    shizukuSandbox = shizukuSandbox,
+                                    registeredItemsProvider = { preferences.loadSpaceItems() }
+                                )
+                                recovered = r.ok
+                                recoverySummary = r.message
+                            }
+                        }
+                    } else {
+                        recoverySummary = sendRes.exceptionOrNull()?.message ?: "AI recovery request failed"
+                    }
+                    val estTokens = if (response != null) 120 else 0
+                    val estCost = if (response != null) 0.0005f else 0f
+                    AiRecoveryResult(
+                        recovered = recovered,
+                        summary = recoverySummary,
+                        tokensUsed = estTokens,
+                        costUsd = estCost,
+                        stepsConsumed = stepsConsumed.coerceAtLeast(1)
+                    )
+                }
+            )
 
-                if (unifiedResult.isFailure) {
-                    val msg = ObservationRedactor.redact(
-                        unifiedResult.exceptionOrNull()?.message ?: "AI request failed",
-                        activeSecrets
+            dismissCheckpoint()
+            updateSession(sessionId) {
+                it.copy(
+                    runState = outcome.finalState,
+                    goalAchieved = outcome.goalAchieved,
+                    currentPhase = outcome.outcomeMessage,
+                    tokensUsed = outcome.tokensUsed,
+                    costUsd = outcome.costUsd,
+                    stepIndex = outcome.stepsExecuted,
+                    actionSuccessCount = outcome.actionSuccessCount,
+                    taskNotes = runState.taskNotes.toMap()
+                )
+            }
+            if (handle.queuedTaskId.isNotBlank()) {
+                val qStatus = if (outcome.goalAchieved) QueuedTaskStatus.COMPLETED else QueuedTaskStatus.FAILED
+                val q = preferences.loadTaskQueue().map {
+                    if (it.id == handle.queuedTaskId) it.copy(status = qStatus, resultSummary = outcome.outcomeMessage) else it
+                }
+                preferences.saveTaskQueue(q)
+            }
+            prependReport(
+                SessionReport(
+                    targetName = runState.currentTarget.name,
+                    targetType = runState.currentTarget.type,
+                    goal = workflow.name,
+                    profileName = profile.name,
+                    modelId = profile.modelId,
+                    sandboxMode = runState.sandboxMode,
+                    startedAtMs = startedAt,
+                    endedAtMs = System.currentTimeMillis(),
+                    outcome = outcome.outcomeMessage,
+                    tokensUsed = outcome.tokensUsed,
+                    costUsd = outcome.costUsd,
+                    bugs = emptyList(),
+                    steps = logs.toList().reversed(),
+                    goalAchieved = outcome.goalAchieved,
+                    actionSuccessCount = outcome.actionSuccessCount
+                )
+            )
+        } finally {
+            finishHandle(sessionId)
+        }
+    }
+
+    private suspend fun runAgentLoop(
+        sessionId: String,
+        handle: ActiveRunHandle,
+        profile: AiProfile,
+        cleanGoal: String,
+        maxSteps: Int,
+        budget: ExecutionBudget,
+        initialStepIndex: Int,
+        initialTokens: Int,
+        initialCost: Float,
+        initialDurationMs: Long,
+        initialHistory: List<String>
+    ) {
+        val runState = handle.runState
+        var currentProfile = profile
+        val activeWeb = runState.webSandbox ?: primaryWebSandbox
+
+        if (runState.sandboxMode == SandboxMode.WEB_SANDBOX) {
+            AutonomousToolExecutor.applyWebPolicy(activeWeb, runState.currentTarget) { preferences.loadSpaceItems() }
+            activeWeb.activateOrSwitchTargetTab(runState.currentTarget.id, runState.currentExactUrl, preserveExistingPage = false)
+        }
+
+        var outcome = "Completed"
+        val logs = mutableListOf<AgentStepLog>()
+        val bugs = mutableListOf<BugFinding>()
+        val recorded = mutableListOf<RecordedAction>()
+        var lastShotPath = ""
+        var shotsCaptured = 0
+        var shotsSkipped = 0
+        var lastRegressionDiff: Float? = null
+        val recentHistory = initialHistory.toMutableList()
+        val trajectories = rememberTrajectoriesFor(runState.currentTarget.name)
+        val startedAt = System.currentTimeMillis() - initialDurationMs
+        var consecutiveNoProgress = 0
+        var queueCaptureNextMoment = false
+        var currentTokens = initialTokens
+        var currentCost = initialCost
+        var actionSuccessCount = 0
+
+        try {
+            // Model-Generated Task Planning
+            if (runState.taskPlan.isEmpty() && initialStepIndex == 0) {
+                updateSession(sessionId) { it.copy(currentPhase = "Generating task plan...") }
+                val regSummary = preferences.loadSpaceItems().joinToString(", ") { it.name }
+                val uiTree = readUiTree(runState.sandboxMode, runState.webSandbox)
+                val modelPlan = runCatching {
+                    unifiedAiAdapter.generateTaskPlan(
+                        profile = currentProfile,
+                        goal = cleanGoal,
+                        targetName = runState.currentTarget.name,
+                        registeredSummary = regSummary,
+                        uiTree = uiTree,
+                        fallbackProfiles = emptyList(),
+                        autoFallbackEnabled = false,
+                        localOfflineOnly = false
                     )
-                    logs.add(
-                        0,
-                        AgentStepLog(
-                            stepIndex = step,
-                            action = AgentActionType.WAIT,
-                            thought = msg,
-                            targetInfo = profile.provider.displayName,
-                            status = "Error"
-                        )
-                    )
-                    outcome = "Error: $msg"
+                }.getOrDefault(emptyList())
+                if (modelPlan.isNotEmpty()) {
+                    runState.taskPlan.clear()
+                    runState.taskPlan.addAll(modelPlan)
+                    updateSession(sessionId) { it.copy(taskPlan = modelPlan) }
+                }
+            }
+
+            val startStep = if (initialStepIndex > 0) initialStepIndex else 1
+            for (step in startStep..budget.maxSteps) {
+                while (handle.isPaused && coroutineContext.isActive) {
+                    delay(300L)
+                }
+                if (!coroutineContext.isActive) {
+                    outcome = "Cancelled by user"
+                    break
+                }
+
+                val currentSettings = _settings.value
+                val elapsedSec = (System.currentTimeMillis() - startedAt) / 1000L
+                if (elapsedSec >= budget.maxDurationSeconds) {
+                    outcome = "Reached session duration budget (${budget.maxDurationSeconds}s)"
+                    dismissCheckpoint()
                     updateSession(sessionId) {
-                        it.copy(runState = AgentRunState.ERROR, currentPhase = "AI Error", lastError = msg, logs = logs.toList())
+                        it.copy(runState = AgentRunState.INCOMPLETE, goalAchieved = false, currentPhase = "Incomplete (duration budget reached)")
+                    }
+                    break
+                }
+                if (currentTokens >= budget.maxTokens || currentCost >= budget.maxCostUsd) {
+                    outcome = "Reached token/cost budget limit"
+                    dismissCheckpoint()
+                    updateSession(sessionId) {
+                        it.copy(runState = AgentRunState.INCOMPLETE, goalAchieved = false, currentPhase = "Incomplete (token budget reached)")
                     }
                     break
                 }
 
-                val unifiedResponse = unifiedResult.getOrThrow()
-                val toolOutcome = unifiedResponse.outcome
-                val decision = toolOutcome.decision
-                val answeredBy = unifiedResponse.answeredByProfile
+                updateSession(sessionId) {
+                    it.copy(
+                        stepIndex = step,
+                        currentPhase = "Observing interface (step $step/$maxSteps)...",
+                        runState = AgentRunState.RUNNING,
+                        currentUrlOrPackage = runState.currentExactUrl
+                    )
+                }
+                updateForegroundNotification()
+
+                val rawElements = readUiTree(runState.sandboxMode, runState.webSandbox)
+                val activeSecrets = preferences.loadProfiles().flatMap { listOf(it.apiKey, it.accountId) }.filter { it.length >= 6 }
+                val liveNodes = ObservationRedactor.sanitizeUiNodes(rawElements, activeSecrets)
+                val beforeUiSig = liveNodes.take(20).joinToString("|") { "${it.kind}:${it.label}:${it.x},${it.y}" }.hashCode()
+                updateSession(sessionId) {
+                    it.copy(liveElements = liveNodes.take(40))
+                }
+
+                // Complex-screen visual understanding heuristic: capture on first step, explicit request,
+                // recovery stall, or sparse DOM (e.g., canvas/image-heavy screens).
+                val isComplexScreen = liveNodes.size < 3
+                val forceCapture = queueCaptureNextMoment ||
+                    (step == 1) ||
+                    isComplexScreen ||
+                    (consecutiveNoProgress >= currentSettings.maxRecoveryRetries)
+                queueCaptureNextMoment = false
+
+                var currentBytes: ByteArray? = null
+                var usedScreenshot = false
+                if (currentProfile.visionEnabled) {
+                    val (canCapture, _) = screenshotVault.canCaptureNow(currentSettings)
+                    if (forceCapture || canCapture) {
+                        val captureDecision = screenshotVault.evaluateAndCapture(
+                            agentKey = sessionId,
+                            settings = currentSettings,
+                            forceExactMoment = forceCapture,
+                            captureFn = { rawCaptureBytes(runState.sandboxMode, runState.webSandbox) }
+                        )
+                        when (captureDecision) {
+                            is CaptureDecision.Captured -> {
+                                lastShotPath = captureDecision.filePath
+                                currentBytes = captureDecision.bytes
+                                shotsCaptured++
+                                usedScreenshot = true
+                            }
+                            is CaptureDecision.SkippedUnchanged -> shotsSkipped++
+                            is CaptureDecision.SkippedRateLimit -> shotsSkipped++
+                            CaptureDecision.Failed -> shotsSkipped++
+                        }
+                    } else {
+                        shotsSkipped++
+                    }
+                }
+
+                val baseline = _baselines.value.firstOrNull { it.targetId == runState.currentTarget.id }
+                if (baseline != null && currentBytes != null) {
+                    screenshotVault.compareWithBaseline(baseline.imagePath, currentBytes)?.let { (diff, _) ->
+                        lastRegressionDiff = diff
+                        if (diff >= currentSettings.visualRegressionThresholdPercent) {
+                            bugs.add(
+                                0,
+                                BugFinding(
+                                    stepIndex = step,
+                                    severity = BugSeverity.HIGH,
+                                    summary = "Visual regression ${"%.1f".format(diff)}% vs baseline '${baseline.label}'",
+                                    detail = "Visual divergence on ${runState.currentTarget.name} exceeds threshold ${currentSettings.visualRegressionThresholdPercent}%.",
+                                    screenshotPath = lastShotPath,
+                                    stepsToReproduce = recentHistory.takeLast(5)
+                                )
+                            )
+                        }
+                    }
+                }
 
                 updateSession(sessionId) {
                     it.copy(
-                        activeProfileName = if (unifiedResponse.fallbackUsed) "${answeredBy.name} (fallback)" else answeredBy.name,
-                        activeTarget = runState.currentTarget,
-                        sandboxMode = runState.sandboxMode,
-                        appStackNames = runState.targetStack.map { s -> s.name },
-                        taskNotes = runState.taskNotes.toMap(),
-                        lastVerifiedSummary = runState.lastVerifiedSummary
+                        currentPhase = "Model reasoning...",
+                        screenshotsCaptured = shotsCaptured,
+                        screenshotsSkipped = shotsSkipped,
+                        tokensSavedEstimate = shotsSkipped * 1000,
+                        lastScreenshotPath = lastShotPath,
+                        lastRegressionDiff = lastRegressionDiff
                     )
                 }
 
-                if (runState.securityPauseReason != null) {
-                    handle.isPaused = true
+                val steeringBatch = mutableListOf<String>()
+                while (true) {
+                    val h = handle.pendingSteeringHints.poll() ?: break
+                    steeringBatch.add(h)
+                }
+                updateSession(sessionId) { it.copy(pendingSteeringCount = 0) }
+
+                val registeredItems = preferences.loadSpaceItems()
+                val registeredSummary = registeredItems.joinToString(", ") { "${it.name} (${it.type.name}: ${it.target})" }
+                val stackSummary = runState.targetStack.joinToString(" -> ") { "${it.item.name} (${it.exactUrl})" }
+                val notesSummary = if (runState.taskNotes.isNotEmpty()) {
+                    runState.taskNotes.entries.joinToString("; ") { "${it.key}=${it.value}" }
+                } else ""
+                val enrichedGoal = buildString {
+                    appendLine(cleanGoal)
+                    appendLine("Step: $step/$maxSteps | Target: ${runState.currentTarget.name} (${runState.currentExactUrl})")
+                    if (runState.taskPlan.isNotEmpty()) appendLine("Plan: ${runState.taskPlan.joinToString(" -> ")}")
+                    if (stackSummary.isNotBlank()) appendLine("App Stack: $stackSummary")
+                    if (registeredSummary.isNotBlank()) appendLine("Registered Apps/Sites: $registeredSummary")
+                    if (notesSummary.isNotBlank()) appendLine("Task Notes: $notesSummary")
+                    if (runState.lastVerifiedSummary.isNotBlank()) appendLine("Last Verified: ${runState.lastVerifiedSummary}")
+                    if (steeringBatch.isNotEmpty()) appendLine("User Steering: ${steeringBatch.joinToString(" | ")}")
+                }.trim()
+
+                val fallbackProfiles = if (currentSettings.autoFallbackEnabled) {
+                    preferences.loadProfiles().filter { it.id != currentProfile.id && it.fallbackEnabled }
+                } else emptyList()
+
+                val extraBugSummaries = mutableListOf<String>()
+                var toolBugReported = false
+                var toolExecutedStatus: String? = null
+                var toolExecutedOk = false
+
+                val request = UnifiedAiRequest(
+                    messages = listOf(UnifiedAiMessage(role = "user", text = enrichedGoal)),
+                    provider = currentProfile.provider,
+                    profile = currentProfile,
+                    model = currentProfile.modelId,
+                    goal = enrichedGoal,
+                    targetName = runState.currentTarget.name,
+                    stepIndex = step,
+                    uiTree = liveNodes,
+                    recentHistory = recentHistory,
+                    screenshotJpeg = currentBytes,
+                    screenshotNote = if (isComplexScreen && currentBytes != null) "Complex/sparse DOM — rely on screenshot vision." else "",
+                    fewShotHints = trajectories,
+                    fallbackProfiles = fallbackProfiles,
+                    autoFallbackEnabled = currentSettings.autoFallbackEnabled,
+                    localOfflineOnly = currentSettings.localOfflineOnly,
+                    toolExecutor = { toolDecision ->
+                        val res = executeToolWithVerification(
+                            sessionId = sessionId,
+                            handle = handle,
+                            step = step,
+                            beforeUiSig = beforeUiSig,
+                            toolDecision = toolDecision,
+                            recentHistory = recentHistory,
+                            currentSettings = currentSettings,
+                            bugs = bugs,
+                            extraBugSummaries = extraBugSummaries,
+                            onShotCaptured = { p ->
+                                lastShotPath = p
+                                shotsCaptured++
+                            },
+                            onBugReported = { toolBugReported = true },
+                            onCaptureMomentQueued = { queueCaptureNextMoment = true },
+                            onExecuted = { st, _ -> toolExecutedStatus = st }
+                        )
+                        toolExecutedOk = res.ok
+                        res
+                    }
+                )
+
+                val sendResult = unifiedAiAdapter.sendAIRequest(request)
+                if (sendResult.isFailure) {
+                    val errMsg = sendResult.exceptionOrNull()?.message ?: "AI request failed"
+                    outcome = "Error: $errMsg"
                     updateSession(sessionId) {
                         it.copy(
-                            runState = AgentRunState.PAUSED,
-                            currentPhase = runState.securityPauseReason ?: "Paused: user verification required"
+                            runState = AgentRunState.FAILED,
+                            goalAchieved = false,
+                            lastError = errMsg,
+                            currentPhase = "Error: ${errMsg.take(80)}"
                         )
                     }
-                    updateForegroundNotification()
+                    break
                 }
 
-                if (decision.action == AgentActionType.CAPTURE_MOMENT && !toolQueuedCaptureMoment) {
-                    forceNextExactScreenshot = true
-                    logs.add(
-                        0,
-                        AgentStepLog(
-                            stepIndex = step,
-                            action = decision.action,
-                            thought = decision.thought.ifBlank { "Requested exact-moment screenshot for next step." },
-                            targetInfo = "Next frame",
-                            status = "Queued",
-                            screenshotUsed = true
-                        )
-                    )
-                    updateSession(sessionId) { it.copy(logs = logs.toList()) }
-                    delay(450L)
-                    continue
-                } else if (toolQueuedCaptureMoment && decision.action == AgentActionType.CAPTURE_MOMENT) {
-                    logs.add(
-                        0,
-                        AgentStepLog(
-                            stepIndex = step,
-                            action = decision.action,
-                            thought = toolOutcome.modelFinalReply.ifBlank { decision.thought.ifBlank { "Screenshot queued." } },
-                            targetInfo = "tool:capture_moment",
-                            status = "Queued",
-                            screenshotUsed = true
-                        )
-                    )
-                    updateSession(sessionId) { it.copy(logs = logs.toList(), latestThought = toolOutcome.modelFinalReply.ifBlank { decision.thought }) }
-                    delay(450L)
-                    continue
+                val unifiedResponse = sendResult.getOrThrow()
+                if (unifiedResponse.answeredByProfile.id != currentProfile.id) {
+                    currentProfile = unifiedResponse.answeredByProfile
+                    updateSession(sessionId) { it.copy(activeProfileName = currentProfile.name) }
                 }
 
+                val toolOutcome = unifiedResponse.outcome
+                val decision = toolOutcome.decision
+                currentTokens += if (currentBytes != null) 450 else 180
+                currentCost += if (currentBytes != null) 0.001f else 0.0004f
+
+                val sig = AutonomousToolExecutor.buildActionSignature(decision, beforeUiSig)
+                val wasDuplicate = sig == runState.lastActionSignature
+                if (wasDuplicate) {
+                    runState.consecutiveDuplicateActions++
+                } else {
+                    runState.lastActionSignature = sig
+                    runState.consecutiveDuplicateActions = 0
+                }
                 var execStatus: String
+                val stepHasRecovery = false
+
                 if (toolOutcome.executedViaTool) {
-                    execStatus = toolOutcome.executionResult?.status ?: executedStatusFromTool.ifBlank { "Executed" }
-                    if (decision.action in VERIFY_ACTIONS) {
-                        if (executedUiChanged || toolOutcome.executionResult?.uiChanged == true) {
-                            consecutiveNoProgress = 0
-                        } else if (!execStatus.startsWith("Failed") && !execStatus.startsWith("Blocked")) {
-                            consecutiveNoProgress++
-                        }
+                    execStatus = toolOutcome.executionResult?.status ?: toolExecutedStatus ?: "Executed"
+                    if (toolOutcome.executionResult?.ok == true || toolExecutedOk || decision.action == AgentActionType.DONE) {
+                        actionSuccessCount++
                     }
                 } else {
-                    val fallbackRes = executeToolWithVerification(
+                    val singleResult = executeToolWithVerification(
                         sessionId = sessionId,
                         handle = handle,
                         step = step,
@@ -845,106 +1039,26 @@ class AgentOrchestrator(
                         currentSettings = currentSettings,
                         bugs = bugs,
                         extraBugSummaries = extraBugSummaries,
-                        onShotCaptured = { path -> lastShotPath = path; shotsCaptured++ },
+                        onShotCaptured = { p ->
+                            lastShotPath = p
+                            shotsCaptured++
+                        },
                         onBugReported = { toolBugReported = true },
-                        onCaptureMomentQueued = { forceNextExactScreenshot = true; toolQueuedCaptureMoment = true },
-                        onExecuted = { status, changed ->
-                            executedStatusFromTool = status
-                            executedUiChanged = changed
-                        }
+                        onCaptureMomentQueued = { queueCaptureNextMoment = true },
+                        onExecuted = { _, _ -> }
                     )
-                    execStatus = fallbackRes.status
-                    if (decision.action in VERIFY_ACTIONS) {
-                        if (fallbackRes.uiChanged) consecutiveNoProgress = 0 else consecutiveNoProgress++
+                    execStatus = singleResult.status
+                    if (singleResult.ok) {
+                        actionSuccessCount++
                     }
                 }
 
-                // Duplicate-action loop guard
-                val actionSig = AutonomousToolExecutor.buildActionSignature(decision, beforeUiSig)
-                val isMutating = AuraToolCatalog.isMutatingAction(decision.action.name.lowercase())
-                if (isMutating && actionSig == runState.lastActionSignature) {
-                    runState.consecutiveDuplicateActions++
-                } else {
-                    runState.lastActionSignature = actionSig
-                    runState.consecutiveDuplicateActions = 0
-                }
-
-                // Token & cost estimate per step
-                val stepTokens = if (profile.provider == com.auraspace.app.model.AiProvider.OFFLINE_HEURISTIC) 0
-                else (600 + safeUiNodes.size * 18 + (if (usedScreenshot) 1050 else 0))
-                val stepCostUsd = if (profile.provider.isLocalOnly || profile.provider.isFreeTier) 0f else (stepTokens / 1_000_000f) * 1.25f
-                val prevSnap = _sessions.value.firstOrNull { it.sessionId == sessionId }
-                val nextTokens = (prevSnap?.tokensUsed ?: 0) + stepTokens
-                val nextCost = (prevSnap?.costUsd ?: 0f) + stepCostUsd
-
-                // Automatic failure / loop recovery
-                val shouldRecover = currentSettings.autoRecoveryEnabled &&
-                    (execStatus.startsWith("Failed") ||
-                        consecutiveNoProgress >= currentSettings.maxRecoveryRetries ||
-                        runState.consecutiveDuplicateActions >= 2) &&
-                    decision.action != AgentActionType.DONE &&
-                    decision.action != AgentActionType.REPORT_BUG
-
-                if (shouldRecover) {
-                    stepHasRecovery = true
-                    val activeWeb = runState.webSandbox ?: primaryWebSandbox
-                    execStatus = if (consecutiveNoProgress % 2 == 0) {
-                        AutonomousToolExecutor.executeLegacyGesture(
-                            runState.sandboxMode,
-                            activeWeb,
-                            shizukuSandbox,
-                            AgentDecision(
-                                thought = "Auto-recovery scroll",
-                                action = AgentActionType.SWIPE,
-                                x = 500f,
-                                y = 760f,
-                                x2 = 500f,
-                                y2 = 280f,
-                                durationMs = 340L
-                            )
-                        )
-                        "Recovered (scroll)"
-                    } else {
-                        AutonomousToolExecutor.executeLegacyGesture(
-                            runState.sandboxMode,
-                            activeWeb,
-                            shizukuSandbox,
-                            AgentDecision(thought = "Auto-recovery back", action = AgentActionType.PRESS_BACK)
-                        )
-                        "Recovered (back)"
-                    }
-                    consecutiveNoProgress = 0
-                    runState.consecutiveDuplicateActions = 0
+                if (wasDuplicate && decision.action !in listOf(AgentActionType.WAIT, AgentActionType.DONE, AgentActionType.UPDATE_TASK_PLAN)) {
+                    consecutiveNoProgress++
                 } else if (execStatus.startsWith("Failed")) {
                     consecutiveNoProgress++
                 } else {
                     consecutiveNoProgress = 0
-                }
-
-                if (decision.action == AgentActionType.REPORT_BUG && !toolBugReported) {
-                    if (lastShotPath.isBlank() || screenshotVault.canCaptureNow(currentSettings).first) {
-                        val shot = screenshotVault.evaluateAndCapture(
-                            agentKey = sessionId,
-                            settings = currentSettings,
-                            forceExactMoment = true,
-                            captureFn = { rawCaptureBytes(runState.sandboxMode, runState.webSandbox) }
-                        )
-                        if (shot is CaptureDecision.Captured) {
-                            lastShotPath = shot.filePath
-                            shotsCaptured++
-                        }
-                    }
-                    bugs.add(
-                        0,
-                        BugFinding(
-                            stepIndex = step,
-                            severity = BugSeverity.fromRaw(decision.bugSeverity),
-                            summary = decision.bugSummary.ifBlank { decision.thought.take(90) },
-                            detail = decision.thought,
-                            screenshotPath = lastShotPath,
-                            stepsToReproduce = recentHistory.takeLast(5)
-                        )
-                    )
                 }
 
                 val nativeToolUsed = toolOutcome.traces.any { it.usedNativeToolCall }
@@ -964,11 +1078,8 @@ class AgentOrchestrator(
                             append(" — ")
                             append(toolOutcome.modelFinalReply.take(160))
                         }
-                        if (extraBugSummaries.isNotEmpty() && decision.action != AgentActionType.REPORT_BUG) {
+                        if (extraBugSummaries.isNotEmpty() && !toolBugReported) {
                             append(" [Bug: ${extraBugSummaries.joinToString(", ")}]")
-                        }
-                        if (unifiedResponse.fallbackUsed && unifiedResponse.fallbackBanner != null) {
-                            append(" [Fallback: ${unifiedResponse.fallbackBanner}]")
                         }
                     }.trim(),
                     activeSecrets
@@ -986,7 +1097,7 @@ class AgentOrchestrator(
                         isRecovery = stepHasRecovery
                     )
                 )
-                recentHistory.add("${decision.action.name} $targetDesc — ${combinedThought.take(75)}")
+                recentHistory.add("Step $step: ${decision.action.name} $targetDesc — ${combinedThought.take(75)}")
 
                 if (decision.action in RECORDABLE_ACTIONS) {
                     recorded.add(
@@ -1012,16 +1123,18 @@ class AgentOrchestrator(
                         screenshotsCaptured = shotsCaptured,
                         screenshotsSkipped = shotsSkipped,
                         tokensSavedEstimate = shotsSkipped * 1000,
-                        tokensUsed = nextTokens,
-                        costUsd = nextCost,
+                        tokensUsed = currentTokens,
+                        costUsd = currentCost,
                         lastScreenshotPath = lastShotPath,
                         lastRegressionDiff = lastRegressionDiff,
                         activeTarget = runState.currentTarget,
                         sandboxMode = runState.sandboxMode,
-                        appStackNames = runState.targetStack.map { s -> s.name },
+                        appStackNames = runState.targetStack.map { s -> s.item.name },
                         taskNotes = runState.taskNotes.toMap(),
                         taskPlan = runState.taskPlan.toList(),
-                        lastVerifiedSummary = runState.lastVerifiedSummary
+                        lastVerifiedSummary = runState.lastVerifiedSummary,
+                        actionSuccessCount = actionSuccessCount,
+                        currentUrlOrPackage = runState.currentExactUrl
                     )
                 }
 
@@ -1032,54 +1145,63 @@ class AgentOrchestrator(
                     targetType = currTarget.type,
                     targetAddress = currTarget.target,
                     componentName = currTarget.componentName,
-                    profileId = profile.id,
+                    profileId = currentProfile.id,
                     goal = cleanGoal,
                     nextStepIndex = step + 1,
-                    maxSteps = maxSteps,
+                    maxSteps = budget.maxSteps,
                     recentHistory = recentHistory.takeLast(6),
-                    tokensUsed = nextTokens,
-                    costUsd = nextCost,
-                    appStackIds = runState.targetStack.map { it.id },
+                    tokensUsed = currentTokens,
+                    costUsd = currentCost,
+                    elapsedDurationMs = System.currentTimeMillis() - startedAt,
+                    exactUrl = runState.currentExactUrl,
+                    tabKey = runState.currentTabKey,
+                    appStackIds = runState.targetStack.map { it.item.id },
+                    appStackEntries = runState.targetStack.toList(),
+                    variables = runState.variables.toMap(),
                     taskNotes = runState.taskNotes.toMap(),
                     taskPlan = runState.taskPlan.toList()
                 )
                 _savedCheckpoint.value = cp
                 preferences.saveCheckpoint(cp)
 
-                if (nextTokens >= currentSettings.maxTokenBudgetPerSession || nextCost >= currentSettings.maxCostBudgetUsd) {
-                    outcome = "Paused: budget limit reached ($nextTokens tok / $${"%.3f".format(nextCost)})"
-                    updateSession(sessionId) {
-                        it.copy(runState = AgentRunState.PAUSED, currentPhase = outcome)
-                    }
-                    handle.isPaused = true
-                }
-
                 if (decision.action == AgentActionType.DONE) {
-                    outcome = "Completed: ${decision.thought.ifBlank { "Goal finished" }}"
-                    preferences.saveTrajectory(
-                        TrajectoryMemory(
-                            targetName = currTarget.name,
-                            goal = cleanGoal,
-                            stepSummary = recentHistory.takeLast(5)
+                    val isSuccess = decision.completionSuccess
+                    outcome = if (isSuccess) "Completed: ${decision.thought.ifBlank { "Goal finished" }}" else "Failed: ${decision.thought.ifBlank { "Goal not achieved" }}"
+                    if (isSuccess) {
+                        preferences.saveTrajectory(
+                            TrajectoryMemory(
+                                targetName = currTarget.name,
+                                goal = cleanGoal,
+                                stepSummary = recentHistory.takeLast(5)
+                            )
                         )
-                    )
+                    }
                     dismissCheckpoint()
+                    val finalRunState = if (isSuccess) AgentRunState.COMPLETED else AgentRunState.FAILED
                     updateSession(sessionId) {
-                        it.copy(runState = AgentRunState.COMPLETED, currentPhase = "Session completed")
+                        it.copy(
+                            runState = finalRunState,
+                            goalAchieved = isSuccess,
+                            currentPhase = if (isSuccess) "Session completed" else "Session failed"
+                        )
                     }
                     break
                 }
 
-                if (step == maxSteps) {
-                    outcome = "Reached max step limit ($maxSteps)"
+                if (step >= budget.maxSteps) {
+                    outcome = "Reached max step limit (${budget.maxSteps})"
                     dismissCheckpoint()
                     updateSession(sessionId) {
-                        it.copy(runState = AgentRunState.COMPLETED, currentPhase = "Completed (step limit)")
+                        it.copy(
+                            runState = AgentRunState.INCOMPLETE,
+                            goalAchieved = false,
+                            currentPhase = "Incomplete (step limit reached)"
+                        )
                     }
                     break
                 }
 
-                delay(Random.nextLong(550L, 1150L))
+                delay(Random.nextLong(200L, 500L))
             }
         } finally {
             val finalSnap = _sessions.value.firstOrNull { it.sessionId == sessionId }
@@ -1090,21 +1212,23 @@ class AgentOrchestrator(
                         targetName = endTarget.name,
                         targetType = endTarget.type,
                         goal = cleanGoal,
-                        profileName = profile.name,
-                        modelId = profile.modelId,
+                        profileName = currentProfile.name,
+                        modelId = currentProfile.modelId,
                         sandboxMode = runState.sandboxMode,
                         startedAtMs = startedAt,
                         endedAtMs = System.currentTimeMillis(),
                         outcome = outcome,
                         tokensSavedEstimate = shotsSkipped * 1000,
-                        tokensUsed = finalSnap?.tokensUsed ?: 0,
-                        costUsd = finalSnap?.costUsd ?: 0f,
+                        tokensUsed = finalSnap?.tokensUsed ?: currentTokens,
+                        costUsd = finalSnap?.costUsd ?: currentCost,
                         screenshotsCaptured = shotsCaptured,
                         screenshotsSkipped = shotsSkipped,
                         regressionDiffPercent = lastRegressionDiff,
                         bugs = bugs.toList(),
                         steps = logs.toList().reversed(),
-                        recordedActions = recorded.toList()
+                        recordedActions = recorded.toList(),
+                        goalAchieved = finalSnap?.goalAchieved ?: false,
+                        actionSuccessCount = actionSuccessCount
                     )
                 )
             }
@@ -1173,8 +1297,8 @@ class AgentOrchestrator(
             AgentActionType.DONE -> {
                 ToolExecutionResult(
                     ok = true,
-                    status = "Done",
-                    message = "Goal marked complete: ${toolDecision.thought.ifBlank { "finished" }}"
+                    status = if (toolDecision.completionSuccess) "Done" else "Done (failed)",
+                    message = "Goal finished: ${toolDecision.thought.ifBlank { if (toolDecision.completionSuccess) "success" else "failed" }}"
                 )
             }
             else -> {
@@ -1201,7 +1325,7 @@ class AgentOrchestrator(
                             liveElements = afterNodes.take(40),
                             activeTarget = runState.currentTarget,
                             sandboxMode = runState.sandboxMode,
-                            appStackNames = runState.targetStack.map { s -> s.name },
+                            appStackNames = runState.targetStack.map { s -> s.item.name },
                             taskNotes = runState.taskNotes.toMap()
                         )
                     }
@@ -1218,7 +1342,10 @@ class AgentOrchestrator(
         }
     }
 
-    // --- MCP Bridge Delegate ---
+    // --- McpBridgeDelegate & ControllerBridgeDelegate Implementation ---
+
+    override fun getMachineReadableDocsJson(): JSONObject =
+        AuraToolCatalog.buildMachineReadableDocsJson()
 
     override fun listRegisteredAppsJson(): JSONArray {
         val arr = JSONArray()
@@ -1234,8 +1361,11 @@ class AgentOrchestrator(
         return arr
     }
 
-    override fun getStatusJson(): JSONObject {
-        val snap = _snapshot.value
+    override fun getStatusJson(): JSONObject = getFullStateJson()
+
+    override fun getFullStateJson(sessionId: String?): JSONObject {
+        val targetSessionId = sessionId ?: _selectedSessionId.value ?: _sessions.value.firstOrNull()?.sessionId
+        val snap = _sessions.value.firstOrNull { it.sessionId == targetSessionId } ?: _snapshot.value
         return JSONObject().apply {
             put("sessionId", snap.sessionId)
             put("runState", snap.runState.name)
@@ -1245,11 +1375,19 @@ class AgentOrchestrator(
             put("stepIndex", snap.stepIndex)
             put("maxSteps", snap.maxSteps)
             put("currentPhase", snap.currentPhase)
+            put("latestThought", snap.latestThought)
+            put("tokensUsed", snap.tokensUsed)
+            put("costUsd", snap.costUsd.toDouble())
+            put("goalAchieved", snap.goalAchieved)
+            put("actionSuccessCount", snap.actionSuccessCount)
+            put("executionMode", snap.executionMode.name)
+            put("controllerId", snap.controllerId)
+            put("controllerType", snap.controllerType)
             put("appStack", JSONArray(snap.appStackNames))
             put("taskPlan", JSONArray(snap.taskPlan))
             put("taskNotes", JSONObject(snap.taskNotes))
             val els = JSONArray()
-            snap.liveElements.take(25).forEach { n ->
+            snap.liveElements.take(30).forEach { n ->
                 els.put(
                     JSONObject()
                         .put("index", n.index)
@@ -1260,6 +1398,19 @@ class AgentOrchestrator(
                 )
             }
             put("liveElements", els)
+        }
+    }
+
+    override suspend fun captureScreenshotBase64Json(): JSONObject {
+        val activeHandle = _selectedSessionId.value?.let { handles[it] } ?: handles.values.firstOrNull()
+        val mode = activeHandle?.runState?.sandboxMode ?: SandboxMode.WEB_SANDBOX
+        val web = activeHandle?.runState?.webSandbox ?: primaryWebSandbox
+        val bytes = rawCaptureBytes(mode, web)
+        return if (bytes != null && bytes.isNotEmpty()) {
+            val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+            JSONObject().put("ok", true).put("mimeType", "image/jpeg").put("base64", b64)
+        } else {
+            JSONObject().put("ok", false).put("error", "Screenshot capture returned empty bytes")
         }
     }
 
@@ -1277,14 +1428,85 @@ class AgentOrchestrator(
         val profile = preferences.getSelectedProfileId()?.let { id -> profiles.firstOrNull { it.id == id } }
             ?: profiles.firstOrNull()
             ?: return JSONObject().put("ok", false).put("error", "No AI profile configured")
-        val sid = startSession(matched, profile, goal, maxSteps.coerceIn(3, 60))
+        val sid = startSession(matched, profile, goal, maxSteps.coerceIn(3, 1000))
         return JSONObject()
             .put("ok", true)
             .put("sessionId", sid)
             .put("target", matched.name)
     }
 
-    override suspend fun executeToolCall(toolName: String, args: JSONObject): JSONObject {
+    override fun startControlledTask(
+        targetQuery: String,
+        goal: String,
+        mode: ExecutionMode,
+        budget: ExecutionBudget,
+        workflowId: String,
+        variables: Map<String, String>,
+        controllerId: String,
+        controllerType: String,
+        enqueueOnly: Boolean
+    ): JSONObject {
+        if (enqueueOnly) {
+            val task = QueuedTask(
+                controllerId = controllerId,
+                controllerType = ControllerType.fromRaw(controllerType),
+                mode = mode,
+                targetQuery = targetQuery,
+                goal = goal,
+                workflowId = workflowId,
+                variables = variables,
+                budget = budget
+            )
+            val q = preferences.loadTaskQueue() + task
+            preferences.saveTaskQueue(q)
+            return JSONObject().put("ok", true).put("enqueued", true).put("taskId", task.id)
+        }
+        val items = preferences.loadSpaceItems()
+        val route = ApplicationRouter.resolveTarget(targetQuery, items, context.packageManager)
+        val matched = when (route) {
+            is RouteResolution.MatchedWeb -> route.item
+            is RouteResolution.MatchedApp -> route.item
+            is RouteResolution.BlockedUnregistered -> {
+                return JSONObject().put("ok", false).put("error", route.reason)
+            }
+        }
+        val workflow = if (workflowId.isNotBlank()) {
+            preferences.loadWorkflows().firstOrNull { it.id == workflowId }
+        } else null
+        val profiles = preferences.loadProfiles()
+        val profile = preferences.getSelectedProfileId()?.let { id -> profiles.firstOrNull { it.id == id } }
+            ?: profiles.firstOrNull()
+            ?: AiProfile(id = "default_gemini", name = "Gemini", provider = AiProvider.GEMINI)
+
+        val sid = startSessionInternal(
+            target = matched,
+            profile = profile,
+            goal = goal.ifBlank { workflow?.name ?: "Execute controlled task" },
+            budget = budget,
+            workflow = workflow,
+            initialVariables = variables,
+            executionMode = mode,
+            controllerId = controllerId,
+            controllerType = controllerType
+        )
+        return JSONObject().put("ok", true).put("sessionId", sid).put("target", matched.name)
+    }
+
+    override suspend fun executeToolCall(toolName: String, args: JSONObject): JSONObject =
+        executeControlledCommand("mcp_client", "MCP_CLIENT", toolName, args)
+
+    override suspend fun executeControlledCommand(
+        controllerId: String,
+        controllerType: String,
+        toolName: String,
+        args: JSONObject
+    ): JSONObject {
+        val (allowed, holder) = coordinator.verifyMutationAllowed(controllerId)
+        if (!allowed && AuraToolCatalog.isMutatingAction(toolName)) {
+            return JSONObject()
+                .put("ok", false)
+                .put("error", "Action blocked: active controller lease held by ${holder?.controllerId}")
+        }
         val decision = AuraToolCatalog.parseDecisionFromToolArgs(toolName, args)
         val activeHandle = _selectedSessionId.value?.let { handles[it] } ?: handles.values.firstOrNull()
         val runState = activeHandle?.runState ?: run {
@@ -1301,6 +1523,277 @@ class AgentOrchestrator(
             registeredItemsProvider = { preferences.loadSpaceItems() }
         )
         return AuraToolCatalog.toRestResponseObject(res)
+    }
+
+    override fun listWorkflowsJson(): JSONArray {
+        val arr = JSONArray()
+        preferences.loadWorkflows().forEach { arr.put(it.toJson()) }
+        return arr
+    }
+
+    override fun saveWorkflowJson(workflowJson: JSONObject): JSONObject {
+        val workflow = BotWorkflow.fromJson(workflowJson)
+        val current = preferences.loadWorkflows().filterNot { it.id == workflow.id }
+        val updated = current + workflow
+        preferences.saveWorkflows(updated)
+        return JSONObject().put("ok", true).put("workflowId", workflow.id).put("name", workflow.name)
+    }
+
+    override fun deleteWorkflowJson(workflowId: String): JSONObject {
+        val current = preferences.loadWorkflows()
+        val updated = current.filterNot { it.id == workflowId }
+        preferences.saveWorkflows(updated)
+        return JSONObject().put("ok", true).put("workflowId", workflowId)
+    }
+
+    override fun runWorkflowNow(
+        workflowId: String,
+        controllerId: String,
+        controllerType: String,
+        variablesOverride: Map<String, String>
+    ): JSONObject {
+        val workflow = preferences.loadWorkflows().firstOrNull { it.id == workflowId }
+            ?: return JSONObject().put("ok", false).put("error", "Workflow not found: $workflowId")
+        val items = preferences.loadSpaceItems()
+        val route = ApplicationRouter.resolveTarget(workflow.targetQuery, items, context.packageManager)
+        val matched = when (route) {
+            is RouteResolution.MatchedWeb -> route.item
+            is RouteResolution.MatchedApp -> route.item
+            is RouteResolution.BlockedUnregistered -> {
+                return JSONObject().put("ok", false).put("error", route.reason)
+            }
+        }
+        val profiles = preferences.loadProfiles()
+        val profile = preferences.getSelectedProfileId()?.let { id -> profiles.firstOrNull { it.id == id } }
+            ?: profiles.firstOrNull()
+            ?: AiProfile(id = "default_gemini", name = "Gemini", provider = AiProvider.GEMINI)
+
+        val mergedVars = workflow.variables + variablesOverride
+        val sid = startSessionInternal(
+            target = matched,
+            profile = profile,
+            goal = workflow.name,
+            budget = workflow.budget,
+            workflow = workflow,
+            initialVariables = mergedVars,
+            executionMode = workflow.mode,
+            controllerId = controllerId,
+            controllerType = controllerType
+        )
+        return JSONObject().put("ok", true).put("sessionId", sid).put("workflowId", workflow.id)
+    }
+
+    override fun listQueueJson(): JSONArray {
+        val arr = JSONArray()
+        preferences.loadTaskQueue().forEach { arr.put(it.toJson()) }
+        return arr
+    }
+
+    override fun enqueueTaskJson(taskJson: JSONObject): JSONObject {
+        val task = QueuedTask.fromJson(taskJson)
+        val current = preferences.loadTaskQueue().filterNot { it.id == task.id }
+        val updated = current + task
+        preferences.saveTaskQueue(updated)
+        processTaskQueue()
+        return JSONObject().put("ok", true).put("taskId", task.id).put("queueSize", updated.size)
+    }
+
+    override fun cancelQueuedOrActiveTask(taskOrSessionId: String, controllerId: String): JSONObject {
+        val queue = preferences.loadTaskQueue()
+        val inQueue = queue.firstOrNull { it.id == taskOrSessionId }
+        if (inQueue != null) {
+            val updated = queue.map { if (it.id == taskOrSessionId) it.copy(status = QueuedTaskStatus.CANCELLED) else it }
+            preferences.saveTaskQueue(updated)
+            return JSONObject().put("ok", true).put("type", "queue_task_cancelled")
+        }
+        val handle = handles[taskOrSessionId]
+        if (handle != null) {
+            stopSession(taskOrSessionId, saveReport = true)
+            return JSONObject().put("ok", true).put("type", "active_session_stopped")
+        }
+        return JSONObject().put("ok", false).put("error", "Task or session not found: $taskOrSessionId")
+    }
+
+    override fun pauseControlledSession(sessionId: String?, controllerId: String): JSONObject {
+        val sid = sessionId ?: _selectedSessionId.value ?: return JSONObject().put("ok", false).put("error", "No active session")
+        pauseSession(sid)
+        return JSONObject().put("ok", true).put("sessionId", sid).put("status", "paused")
+    }
+
+    override fun resumeControlledSession(sessionId: String?, controllerId: String): JSONObject {
+        val sid = sessionId ?: _selectedSessionId.value ?: return JSONObject().put("ok", false).put("error", "No active session")
+        resumeSession(sid)
+        return JSONObject().put("ok", true).put("sessionId", sid).put("status", "resumed")
+    }
+
+    override fun cancelControlledSession(sessionId: String?, controllerId: String): JSONObject {
+        val sid = sessionId ?: _selectedSessionId.value ?: return JSONObject().put("ok", false).put("error", "No active session")
+        stopSession(sid, saveReport = true)
+        return JSONObject().put("ok", true).put("sessionId", sid).put("status", "cancelled")
+    }
+
+    override fun modifyControlledSession(sessionId: String?, patchJson: JSONObject, controllerId: String): JSONObject {
+        val sid = sessionId ?: _selectedSessionId.value ?: return JSONObject().put("ok", false).put("error", "No active session")
+        val handle = handles[sid] ?: return JSONObject().put("ok", false).put("error", "Session handle not active")
+        if (patchJson.has("maxSteps")) {
+            val newSteps = patchJson.optInt("maxSteps")
+            updateSession(sid) { it.copy(maxSteps = newSteps) }
+        }
+        if (patchJson.has("goal")) {
+            val newGoal = patchJson.optString("goal")
+            handle.runState.taskPlan.add("Modified goal: $newGoal")
+        }
+        if (patchJson.has("variables")) {
+            val varsObj = patchJson.optJSONObject("variables")
+            varsObj?.keys()?.forEach { k -> handle.runState.variables[k] = varsObj.optString(k) }
+        }
+        return JSONObject().put("ok", true).put("sessionId", sid)
+    }
+
+    override fun acquireControllerLease(
+        controllerId: String,
+        controllerType: String,
+        sessionId: String,
+        ttlMs: Long
+    ): JSONObject {
+        val ctype = ControllerType.fromRaw(controllerType)
+        val result = coordinator.acquireLease(controllerId, ctype, sessionId, ttlMs)
+        return when (result) {
+            is LeaseAcquireResult.Acquired -> JSONObject().put("ok", true).put("lease", result.lease.toJson())
+            is LeaseAcquireResult.Conflict -> JSONObject().put("ok", false).put("error", "Lease held by ${result.activeLease.controllerId}").put("activeLease", result.activeLease.toJson())
+        }
+    }
+
+    override fun releaseControllerLease(controllerId: String): JSONObject {
+        val ok = coordinator.releaseLease(controllerId)
+        return JSONObject().put("ok", ok)
+    }
+
+    override fun getControllerLeaseJson(): JSONObject {
+        val current = coordinator.currentLease()
+        return if (current != null) {
+            JSONObject().put("ok", true).put("hasLease", true).put("lease", current.toJson())
+        } else {
+            JSONObject().put("ok", true).put("hasLease", false)
+        }
+    }
+
+    override fun dispatchExternalEvent(eventName: String, payload: JSONObject): JSONObject {
+        val workflows = preferences.loadWorkflows().filter { wf ->
+            wf.enabled && wf.triggers.any { trig ->
+                trig.enabled && trig.type == com.auraspace.app.model.TriggerType.WEBHOOK_EVENT &&
+                    (trig.eventName.equals(eventName, ignoreCase = true) || trig.matchPattern.equals(eventName, ignoreCase = true))
+            }
+        }
+        val queuedIds = JSONArray()
+        val vars = buildMap {
+            payload.keys().forEach { k -> put(k, payload.optString(k)) }
+        }
+        workflows.forEach { wf ->
+            val task = QueuedTask(
+                controllerId = "webhook_event",
+                controllerType = ControllerType.REST_BOT,
+                mode = wf.mode,
+                targetQuery = wf.targetQuery,
+                goal = wf.name,
+                workflowId = wf.id,
+                variables = wf.variables + vars,
+                budget = wf.budget
+            )
+            val current = preferences.loadTaskQueue()
+            preferences.saveTaskQueue(current + task)
+            queuedIds.put(task.id)
+        }
+        processTaskQueue()
+        return JSONObject()
+            .put("ok", true)
+            .put("triggeredWorkflows", workflows.size)
+            .put("queuedTaskIds", queuedIds)
+    }
+
+    override fun registerDynamicProviderJson(providerJson: JSONObject): JSONObject {
+        val id = providerJson.optString("id").ifBlank { "prov_${UUID.randomUUID().toString().take(6)}" }
+        val name = providerJson.optString("name", "Custom Provider")
+        val rawProvider = providerJson.optString("provider", "OPENAI").trim().uppercase()
+        val providerType = AiProvider.values().firstOrNull {
+            it.name == rawProvider || it.displayName.equals(rawProvider, ignoreCase = true)
+        } ?: AiProvider.OPENAI
+        val modelId = providerJson.optString("modelId", "default")
+        val baseUrl = providerJson.optString("baseUrl", "")
+        val apiKey = providerJson.optString("apiKey", "")
+        val newProfile = AiProfile(
+            id = id,
+            name = name,
+            provider = providerType,
+            modelId = modelId,
+            baseUrl = baseUrl,
+            apiKey = apiKey
+        )
+        preferences.saveOrUpdateProfile(newProfile)
+        return JSONObject().put("ok", true).put("profileId", id)
+    }
+
+    fun replayScript(script: ReplayScript): String {
+        val target = SpaceItem(
+            id = script.targetId.ifBlank { "replay_${script.id}" },
+            name = script.targetName,
+            type = script.targetType,
+            target = script.targetAddress,
+            componentName = script.componentName
+        )
+        val workflow = BotWorkflow(
+            id = "replay_${script.id}",
+            name = script.name,
+            targetQuery = target.name,
+            mode = ExecutionMode.BOT_ONLY,
+            steps = script.actions.map { act ->
+                com.auraspace.app.model.WorkflowNode.ActionStep(
+                    label = act.note.ifBlank { act.action.name },
+                    action = act.action,
+                    text = act.text,
+                    x = act.x,
+                    y = act.y,
+                    x2 = act.x2,
+                    y2 = act.y2,
+                    durationMs = act.durationMs
+                )
+            },
+            budget = ExecutionBudget(
+                maxSteps = script.actions.size.coerceAtLeast(1) + 5,
+                maxDurationSeconds = _settings.value.maxSessionDurationSeconds
+            )
+        )
+        val profile = preferences.loadProfiles().firstOrNull()
+            ?: AiProfile(id = "replay_bot", name = "Replay Bot", provider = AiProvider.OFFLINE_HEURISTIC)
+        return startSessionInternal(
+            target = target,
+            profile = profile,
+            goal = "Replay ${script.name}",
+            budget = workflow.budget,
+            workflow = workflow,
+            executionMode = ExecutionMode.BOT_ONLY,
+            controllerId = "local_replay",
+            controllerType = "UI_USER"
+        )
+    }
+
+    override fun registerEventSink(id: String, sink: (JSONObject) -> Unit) {
+        eventSinks[id] = sink
+    }
+
+    override fun unregisterEventSink(id: String) {
+        eventSinks.remove(id)
+    }
+
+    private fun broadcastSessionEvent(sessionId: String, eventType: String, payload: JSONObject) {
+        val evt = JSONObject()
+            .put("sessionId", sessionId)
+            .put("event", eventType)
+            .put("timestamp", System.currentTimeMillis())
+            .put("payload", payload)
+        eventSinks.values.forEach { sink ->
+            runCatching { sink(evt) }
+        }
     }
 
     private fun rememberTrajectoriesFor(targetName: String): List<String> =
@@ -1485,6 +1978,9 @@ class AgentOrchestrator(
         AgentActionType.SWIPE,
         AgentActionType.FLING,
         AgentActionType.LONG_PRESS_DRAG -> "(${decision.x.toInt()},${decision.y.toInt()})→(${decision.x2.toInt()},${decision.y2.toInt()})"
+        AgentActionType.SMART_SCROLL -> "${decision.direction} (${(decision.scrollAmountRatio * 100).toInt()}%)"
+        AgentActionType.ELEVATED_ACTION -> "elevated:${decision.elevatedOp.ifBlank { decision.direction }}"
+        AgentActionType.UPDATE_TASK_PLAN -> "plan:${decision.steps.size} steps"
         AgentActionType.TYPE_TEXT -> "\"${ObservationRedactor.redact(decision.text).take(24)}\""
         AgentActionType.REPORT_BUG -> decision.bugSeverity.uppercase()
         else -> mode.label
@@ -1605,6 +2101,8 @@ class AgentOrchestrator(
             AgentActionType.FLING,
             AgentActionType.PINCH_IN,
             AgentActionType.PINCH_OUT,
+            AgentActionType.SMART_SCROLL,
+            AgentActionType.ELEVATED_ACTION,
             AgentActionType.TYPE_TEXT,
             AgentActionType.PRESS_BACK,
             AgentActionType.PRESS_HOME,
@@ -1624,6 +2122,8 @@ class AgentOrchestrator(
             AgentActionType.LONG_PRESS_DRAG,
             AgentActionType.SWIPE,
             AgentActionType.FLING,
+            AgentActionType.SMART_SCROLL,
+            AgentActionType.ELEVATED_ACTION,
             AgentActionType.TYPE_TEXT,
             AgentActionType.PRESS_BACK
         )

@@ -13,6 +13,7 @@ interface IAuraShellService {
     boolean injectSwipe(float x1, float y1, float x2, float y2, int durationMs) = 8;
     boolean injectText(String text) = 9;
     boolean injectKeyEvent(int keyCode) = 10;
+    boolean executeElevatedAction(String op, String target) = 11;
 
     void destroy() = 16777114;
 }

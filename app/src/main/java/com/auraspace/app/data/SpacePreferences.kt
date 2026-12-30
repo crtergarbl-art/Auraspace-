@@ -50,7 +50,10 @@ class SpacePreferences(context: Context) {
                 githubRepoUrl = obj.optString("githubRepoUrl", ""),
                 jiraBaseUrl = obj.optString("jiraBaseUrl", ""),
                 mcpBridgeEnabled = obj.optBoolean("mcpBridgeEnabled", false),
-                mcpPort = obj.optInt("mcpPort", 3847).coerceIn(1024, 65535)
+                mcpPort = obj.optInt("mcpPort", 3847).coerceIn(1024, 65535),
+                mcpRemoteAccessEnabled = obj.optBoolean("mcpRemoteAccessEnabled", false),
+                defaultMaxSteps = obj.optInt("defaultMaxSteps", 25).coerceIn(1, 1000),
+                maxSessionDurationSeconds = obj.optLong("maxSessionDurationSeconds", 900L).coerceIn(15L, 7200L)
             )
         }.getOrDefault(EngineSettings())
     }
@@ -72,6 +75,9 @@ class SpacePreferences(context: Context) {
             put("jiraBaseUrl", settings.jiraBaseUrl)
             put("mcpBridgeEnabled", settings.mcpBridgeEnabled)
             put("mcpPort", settings.mcpPort)
+            put("mcpRemoteAccessEnabled", settings.mcpRemoteAccessEnabled)
+            put("defaultMaxSteps", settings.defaultMaxSteps)
+            put("maxSessionDurationSeconds", settings.maxSessionDurationSeconds)
         }
         prefs.edit().putString(KEY_ENGINE_SETTINGS, obj.toString()).apply()
     }
@@ -81,10 +87,28 @@ class SpacePreferences(context: Context) {
             prefs.edit().remove(KEY_CHECKPOINT).apply()
             return
         }
-        val histArr = JSONArray().apply { cp.recentHistory.takeLast(8).forEach { put(it) } }
+        val histArr = JSONArray().apply { cp.recentHistory.takeLast(12).forEach { put(it) } }
         val stackArr = JSONArray().apply { cp.appStackIds.forEach { put(it) } }
-        val planArr = JSONArray().apply { cp.taskPlan.take(10).forEach { put(it) } }
+        val planArr = JSONArray().apply { cp.taskPlan.take(16).forEach { put(it) } }
         val notesObj = JSONObject().apply { cp.taskNotes.forEach { (k, v) -> put(k, v) } }
+        val varsObj = JSONObject().apply { cp.variables.forEach { (k, v) -> put(k, v) } }
+        val stackEntriesArr = JSONArray().apply {
+            cp.appStackEntries.forEach { entry ->
+                put(
+                    JSONObject().apply {
+                        put("itemId", entry.item.id)
+                        put("itemName", entry.item.name)
+                        put("itemType", entry.item.type.name)
+                        put("itemTarget", entry.item.target)
+                        put("componentName", entry.item.componentName)
+                        put("exactUrl", entry.exactUrl)
+                        put("tabKey", entry.tabKey)
+                        put("scrollX", entry.scrollX)
+                        put("scrollY", entry.scrollY)
+                    }
+                )
+            }
+        }
         val obj = JSONObject().apply {
             put("targetId", cp.targetId)
             put("targetName", cp.targetName)
@@ -102,6 +126,14 @@ class SpacePreferences(context: Context) {
             put("appStackIds", stackArr)
             put("taskNotes", notesObj)
             put("taskPlan", planArr)
+            put("exactUrl", cp.exactUrl)
+            put("tabKey", cp.tabKey)
+            put("scrollX", cp.scrollX)
+            put("scrollY", cp.scrollY)
+            put("elapsedDurationMs", cp.elapsedDurationMs)
+            put("appStackEntries", stackEntriesArr)
+            put("variables", varsObj)
+            put("lastVerifiedSummary", cp.lastVerifiedSummary)
         }
         prefs.edit().putString(KEY_CHECKPOINT, obj.toString()).apply()
     }
@@ -112,29 +144,62 @@ class SpacePreferences(context: Context) {
             val obj = JSONObject(raw)
             val histArr = obj.optJSONArray("recentHistory") ?: JSONArray()
             val stackArr = obj.optJSONArray("appStackIds") ?: JSONArray()
+            val stackEntriesArr = obj.optJSONArray("appStackEntries") ?: JSONArray()
             val planArr = obj.optJSONArray("taskPlan") ?: JSONArray()
             val notesObj = obj.optJSONObject("taskNotes")
             val notesMap = buildMap<String, String> {
                 notesObj?.keys()?.forEach { k -> put(k, notesObj.optString(k)) }
             }
+            val varsObj = obj.optJSONObject("variables")
+            val varsMap = buildMap<String, String> {
+                varsObj?.keys()?.forEach { k -> put(k, varsObj.optString(k)) }
+            }
+            val stackEntries = List(stackEntriesArr.length()) { idx ->
+                val eo = stackEntriesArr.getJSONObject(idx)
+                val item = SpaceItem(
+                    id = eo.optString("itemId"),
+                    name = eo.optString("itemName"),
+                    type = runCatching { SpaceItemType.valueOf(eo.optString("itemType")) }
+                        .getOrDefault(SpaceItemType.WEB_APP),
+                    target = eo.optString("itemTarget"),
+                    componentName = eo.optString("componentName")
+                )
+                com.auraspace.app.model.TargetSessionContext(
+                    item = item,
+                    exactUrl = eo.optString("exactUrl", item.target),
+                    tabKey = eo.optString("tabKey", item.id),
+                    scrollX = eo.optInt("scrollX", 0),
+                    scrollY = eo.optInt("scrollY", 0)
+                )
+            }
+            val targetId = obj.optString("targetId")
+            val targetAddress = obj.optString("targetAddress")
             com.auraspace.app.model.ActiveSessionCheckpoint(
-                targetId = obj.optString("targetId"),
+                targetId = targetId,
                 targetName = obj.optString("targetName"),
                 targetType = runCatching { SpaceItemType.valueOf(obj.optString("targetType")) }
                     .getOrDefault(SpaceItemType.WEB_APP),
-                targetAddress = obj.optString("targetAddress"),
+                targetAddress = targetAddress,
                 componentName = obj.optString("componentName"),
                 profileId = obj.optString("profileId"),
                 goal = obj.optString("goal"),
                 nextStepIndex = obj.optInt("nextStepIndex", 1),
-                maxSteps = obj.optInt("maxSteps", 20),
+                maxSteps = obj.optInt("maxSteps", 25),
                 recentHistory = List(histArr.length()) { histArr.optString(it) },
                 tokensUsed = obj.optInt("tokensUsed", 0),
                 costUsd = obj.optDouble("costUsd", 0.0).toFloat(),
                 savedAtMs = obj.optLong("savedAtMs", 0L),
                 appStackIds = List(stackArr.length()) { stackArr.optString(it) },
                 taskNotes = notesMap,
-                taskPlan = List(planArr.length()) { planArr.optString(it) }
+                taskPlan = List(planArr.length()) { planArr.optString(it) },
+                exactUrl = obj.optString("exactUrl", targetAddress),
+                tabKey = obj.optString("tabKey", targetId),
+                scrollX = obj.optInt("scrollX", 0),
+                scrollY = obj.optInt("scrollY", 0),
+                elapsedDurationMs = obj.optLong("elapsedDurationMs", 0L),
+                appStackEntries = stackEntries,
+                variables = varsMap,
+                lastVerifiedSummary = obj.optString("lastVerifiedSummary", "")
             )
         }.getOrNull()
     }
@@ -315,6 +380,49 @@ class SpacePreferences(context: Context) {
             )
         }
         prefs.edit().putString(KEY_AI_PROFILES, arr.toString()).apply()
+    }
+
+    fun saveOrUpdateProfile(profile: AiProfile) {
+        val current = loadProfiles().toMutableList()
+        val idx = current.indexOfFirst { it.id == profile.id }
+        if (idx >= 0) {
+            current[idx] = profile
+        } else {
+            current.add(profile)
+        }
+        saveProfiles(current)
+    }
+
+    fun loadWorkflows(): List<com.auraspace.app.model.BotWorkflow> {
+        val raw = prefs.getString(KEY_WORKFLOWS, null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            List(arr.length()) { i ->
+                com.auraspace.app.model.BotWorkflow.fromJson(arr.getJSONObject(i))
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    fun saveWorkflows(workflows: List<com.auraspace.app.model.BotWorkflow>) {
+        val arr = JSONArray()
+        workflows.take(50).forEach { arr.put(it.toJson()) }
+        prefs.edit().putString(KEY_WORKFLOWS, arr.toString()).apply()
+    }
+
+    fun loadTaskQueue(): List<com.auraspace.app.model.QueuedTask> {
+        val raw = prefs.getString(KEY_TASK_QUEUE, null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            List(arr.length()) { i ->
+                com.auraspace.app.model.QueuedTask.fromJson(arr.getJSONObject(i))
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    fun saveTaskQueue(tasks: List<com.auraspace.app.model.QueuedTask>) {
+        val arr = JSONArray()
+        tasks.take(100).forEach { arr.put(it.toJson()) }
+        prefs.edit().putString(KEY_TASK_QUEUE, arr.toString()).apply()
     }
 
     fun getSelectedProfileId(): String? = prefs.getString(KEY_SELECTED_PROFILE, null)
@@ -794,6 +902,8 @@ class SpacePreferences(context: Context) {
         private const val KEY_TRAJECTORIES = "trajectory_memories"
         private const val KEY_CUSTOM_TEMPLATES = "custom_templates"
         private const val KEY_MCP_TOKEN_ENC = "mcp_token_enc"
+        private const val KEY_WORKFLOWS = "bot_workflows"
+        private const val KEY_TASK_QUEUE = "persistent_task_queue"
         private const val MAX_REPORTS = 40
         private const val MAX_SCRIPTS = 40
         private const val MAX_BASELINES = 25

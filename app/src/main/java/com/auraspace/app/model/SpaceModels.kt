@@ -200,7 +200,10 @@ enum class AgentActionType {
     MANAGE_TABS_DIALOG,
     WAIT_FOR_CONTENT,
     VERIFY_STATE,
-    RECORD_TASK_NOTE;
+    RECORD_TASK_NOTE,
+    UPDATE_TASK_PLAN,
+    SMART_SCROLL,
+    ELEVATED_ACTION;
 
     companion object {
         fun fromRaw(raw: String?): AgentActionType {
@@ -210,6 +213,7 @@ enum class AgentActionType {
                 "long_press", "longpress" -> LONG_PRESS
                 "long_press_drag", "drag", "longpressdrag" -> LONG_PRESS_DRAG
                 "swipe", "scroll" -> SWIPE
+                "smart_scroll", "scroll_to", "scroll_page" -> SMART_SCROLL
                 "fling", "flick" -> FLING
                 "pinch_in", "pinchin", "zoom_out" -> PINCH_IN
                 "pinch_out", "pinchout", "zoom_in" -> PINCH_OUT
@@ -232,6 +236,8 @@ enum class AgentActionType {
                 "wait_for_content", "wait_for" -> WAIT_FOR_CONTENT
                 "verify_state", "verify" -> VERIFY_STATE
                 "record_task_note", "save_note", "note" -> RECORD_TASK_NOTE
+                "update_task_plan", "task_plan", "plan" -> UPDATE_TASK_PLAN
+                "elevated_action", "system_action", "shizuku_action" -> ELEVATED_ACTION
                 else -> WAIT
             }
         }
@@ -257,7 +263,12 @@ data class AgentDecision(
     val submit: Boolean = false,
     val noteKey: String = "",
     val expectedText: String = "",
-    val tabIndex: Int = -1
+    val tabIndex: Int = -1,
+    val completionSuccess: Boolean = true,
+    val steps: List<String> = emptyList(),
+    val currentStepIndex: Int = -1,
+    val scrollAmountRatio: Float = 0.75f,
+    val elevatedOp: String = ""
 )
 
 data class UiNodeSummary(
@@ -421,6 +432,27 @@ data class RegressionCheckResult(
     val checkedAtMs: Long = System.currentTimeMillis()
 )
 
+enum class ExecutionMode {
+    AI_ONLY,
+    BOT_ONLY,
+    HYBRID_BOT_AI
+}
+
+data class ExecutionBudget(
+    val maxSteps: Int = 25,
+    val maxDurationSeconds: Long = 900L,
+    val maxTokens: Int = 50_000,
+    val maxCostUsd: Float = 0.50f
+)
+
+data class TargetSessionContext(
+    val item: SpaceItem,
+    val exactUrl: String = item.target,
+    val tabKey: String = item.id,
+    val scrollX: Int = 0,
+    val scrollY: Int = 0
+)
+
 data class EngineSettings(
     val maxScreenshotsPerMinute: Int = 1,
     val screenshotRetentionMinutes: Int = 120,
@@ -436,7 +468,10 @@ data class EngineSettings(
     val githubRepoUrl: String = "",
     val jiraBaseUrl: String = "",
     val mcpBridgeEnabled: Boolean = false,
-    val mcpPort: Int = 3847
+    val mcpPort: Int = 3847,
+    val mcpRemoteAccessEnabled: Boolean = false,
+    val defaultMaxSteps: Int = 25,
+    val maxSessionDurationSeconds: Long = 900L
 )
 
 data class ActiveSessionCheckpoint(
@@ -455,7 +490,15 @@ data class ActiveSessionCheckpoint(
     val savedAtMs: Long = System.currentTimeMillis(),
     val appStackIds: List<String> = emptyList(),
     val taskNotes: Map<String, String> = emptyMap(),
-    val taskPlan: List<String> = emptyList()
+    val taskPlan: List<String> = emptyList(),
+    val exactUrl: String = targetAddress,
+    val tabKey: String = targetId,
+    val scrollX: Int = 0,
+    val scrollY: Int = 0,
+    val elapsedDurationMs: Long = 0L,
+    val appStackEntries: List<TargetSessionContext> = emptyList(),
+    val variables: Map<String, String> = emptyMap(),
+    val lastVerifiedSummary: String = ""
 )
 
 data class TrajectoryMemory(
@@ -522,6 +565,8 @@ enum class AgentRunState {
     RUNNING,
     PAUSED,
     COMPLETED,
+    INCOMPLETE,
+    FAILED,
     STOPPED,
     ERROR
 }
@@ -537,6 +582,8 @@ data class SessionReport(
     val startedAtMs: Long,
     val endedAtMs: Long,
     val outcome: String,
+    val goalAchieved: Boolean = false,
+    val actionSuccessCount: Int = 0,
     val tokensSavedEstimate: Int = 0,
     val tokensUsed: Int = 0,
     val costUsd: Float = 0f,

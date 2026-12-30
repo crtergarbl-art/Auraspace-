@@ -233,6 +233,54 @@ class UserService() : IAuraShellService.Stub() {
         return runCommand(args).first
     }
 
+    override fun executeElevatedAction(op: String?, target: String?): Boolean {
+        val action = op?.trim()?.lowercase().orEmpty()
+        val rawTarget = target?.trim().orEmpty()
+        return when (action) {
+            "force_stop" -> {
+                if (!SAFE_PACKAGE_REGEX.matches(rawTarget)) return false
+                runCommand(listOf("am", "force-stop", rawTarget)).first
+            }
+            "clear_data" -> {
+                if (!SAFE_PACKAGE_REGEX.matches(rawTarget)) return false
+                runCommand(listOf("pm", "clear", rawTarget)).first
+            }
+            "open_settings" -> {
+                val settingsAction = if (rawTarget.isNotBlank() && SAFE_SETTINGS_ACTION_REGEX.matches(rawTarget)) {
+                    rawTarget
+                } else {
+                    "android.settings.SETTINGS"
+                }
+                val args = mutableListOf("am", "start", "-a", settingsAction)
+                if (currentDisplayId > 0) {
+                    args.add("--display")
+                    args.add(currentDisplayId.toString())
+                }
+                runCommand(args).first
+            }
+            "app_info" -> {
+                if (!SAFE_PACKAGE_REGEX.matches(rawTarget)) return false
+                val args = mutableListOf(
+                    "am", "start",
+                    "-a", "android.settings.APPLICATION_DETAILS_SETTINGS",
+                    "-d", "package:$rawTarget"
+                )
+                if (currentDisplayId > 0) {
+                    args.add("--display")
+                    args.add(currentDisplayId.toString())
+                }
+                runCommand(args).first
+            }
+            "install_apk" -> {
+                if (!SAFE_APK_PATH_REGEX.matches(rawTarget) || rawTarget.contains("..")) return false
+                val file = java.io.File(rawTarget)
+                if (!file.exists() || !file.isFile || !file.name.endsWith(".apk", ignoreCase = true)) return false
+                runCommand(listOf("pm", "install", "-r", rawTarget)).first
+            }
+            else -> false
+        }
+    }
+
     private fun captureFromImageReader(quality: Int): ByteArray? = runCatching {
         val image = imageReader?.acquireLatestImage() ?: return null
         try {
@@ -333,5 +381,8 @@ class UserService() : IAuraShellService.Stub() {
 
     companion object {
         private val SAFE_COMPONENT_REGEX = Regex("^[a-zA-Z0-9._$]+/[a-zA-Z0-9._$]+$")
+        private val SAFE_PACKAGE_REGEX = Regex("^[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z0-9_]+)+$")
+        private val SAFE_SETTINGS_ACTION_REGEX = Regex("^android\\.settings\\.[A-Z0-9_]+$")
+        private val SAFE_APK_PATH_REGEX = Regex("^(/data/local/tmp|/sdcard|/storage/emulated/0)/[a-zA-Z0-9._/-]+\\.apk$")
     }
 }

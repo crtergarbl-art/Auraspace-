@@ -11,6 +11,7 @@ import androidx.lifecycle.viewModelScope
 import com.auraspace.app.AuraApplication
 import com.auraspace.app.ai.ConnectionTestResult
 import com.auraspace.app.model.AiProfile
+import com.auraspace.app.model.AiProvider
 import com.auraspace.app.model.EngineSettings
 import com.auraspace.app.model.InstalledAppInfo
 import com.auraspace.app.model.ReplayScript
@@ -58,9 +59,7 @@ class AuraSpaceViewModel(application: Application) : AndroidViewModel(applicatio
     val profiles: StateFlow<List<AiProfile>> = _profiles.asStateFlow()
 
     private val _selectedProfileId = MutableStateFlow(
-        prefs.getSelectedProfileId()?.takeIf { saved -> _profiles.value.any { it.id == saved } }
-            ?: _profiles.value.firstOrNull { it.provider == com.auraspace.app.model.AiProvider.GEMINI_BUILTIN }?.id
-            ?: _profiles.value.firstOrNull()?.id
+        resolveStartupGeminiProfileId(_profiles.value, prefs.getSelectedProfileId())
     )
     val selectedProfileId: StateFlow<String?> = _selectedProfileId.asStateFlow()
 
@@ -445,5 +444,25 @@ class AuraSpaceViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun connectShizuku() {
         shizukuSandbox.requestPermissionOrBind()
+    }
+
+    companion object {
+        fun resolveStartupGeminiProfileId(
+            profiles: List<AiProfile>,
+            savedId: String?
+        ): String? {
+            val savedGemini = savedId?.let { id ->
+                profiles.firstOrNull {
+                    it.id == id &&
+                        (it.provider == AiProvider.GEMINI_BUILTIN || it.provider == AiProvider.GEMINI) &&
+                        it.hasRequiredCredentials()
+                }
+            }
+            if (savedGemini != null) return savedGemini.id
+            return profiles.firstOrNull { it.id == "preset_gemini_builtin" }?.id
+                ?: profiles.firstOrNull { it.provider == AiProvider.GEMINI_BUILTIN }?.id
+                ?: profiles.firstOrNull { it.provider == AiProvider.GEMINI && it.hasRequiredCredentials() }?.id
+                ?: profiles.firstOrNull()?.id
+        }
     }
 }
