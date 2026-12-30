@@ -43,10 +43,12 @@ import kotlin.math.roundToInt
 fun EngineSettingsDialog(
     initial: EngineSettings,
     vaultStats: VaultStats,
+    mcpToken: String = "",
     onDismiss: () -> Unit,
     onSave: (EngineSettings) -> Unit,
     onPurgeNow: () -> Unit
 ) {
+    val context = androidx.compose.ui.platform.LocalContext.current
     var maxShotsPerMin by remember { mutableIntStateOf(initial.maxScreenshotsPerMinute) }
     var retentionMin by remember { mutableIntStateOf(initial.screenshotRetentionMinutes) }
     var changeDetection by remember { mutableStateOf(initial.changeDetectionEnabled) }
@@ -59,6 +61,9 @@ fun EngineSettingsDialog(
     var maxCostBudget by remember { mutableFloatStateOf(initial.maxCostBudgetUsd) }
     var githubRepoUrl by remember { mutableStateOf(initial.githubRepoUrl) }
     var jiraBaseUrl by remember { mutableStateOf(initial.jiraBaseUrl) }
+    var mcpBridgeEnabled by remember { mutableStateOf(initial.mcpBridgeEnabled) }
+    var mcpPortText by remember { mutableStateOf(initial.mcpPort.toString()) }
+    var mcpTokenCopied by remember { mutableStateOf(false) }
 
     val retentionOptions = listOf(30 to "30m", 60 to "1h", 120 to "2h", 360 to "6h", 1440 to "24h")
 
@@ -260,11 +265,80 @@ fun EngineSettingsDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                SettingSwitchRow(
+                    title = "MCP Local Bridge (127.0.0.1)",
+                    subtitle = "Expose AuraSpace tools & registry via JSON-RPC HTTP with bearer auth",
+                    checked = mcpBridgeEnabled,
+                    onCheckedChange = { mcpBridgeEnabled = it },
+                    testTag = "mcp_bridge_switch"
+                )
+                if (mcpBridgeEnabled) {
+                    OutlinedTextField(
+                        value = mcpPortText,
+                        onValueChange = { input ->
+                            mcpPortText = input.filter { it.isDigit() }.take(5)
+                        },
+                        label = { Text("MCP Loopback Port") },
+                        placeholder = { Text("38471") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("mcp_port_input")
+                    )
+                    if (mcpToken.isNotBlank()) {
+                        val maskedToken = if (mcpToken.length > 10) {
+                            "${mcpToken.take(4)}••••${mcpToken.takeLast(4)}"
+                        } else {
+                            "••••••••"
+                        }
+                        Surface(
+                            shape = MaterialTheme.shapes.small,
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Endpoint: http://127.0.0.1:${mcpPortText.toIntOrNull()?.coerceIn(1024, 65535) ?: initial.mcpPort}/mcp",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Text(
+                                        text = "Bearer Token: $maskedToken",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                TextButton(
+                                    onClick = {
+                                        val cm = context.getSystemService(android.content.ClipboardManager::class.java)
+                                        cm?.setPrimaryClip(
+                                            android.content.ClipData.newPlainText("AuraSpace MCP Token", mcpToken)
+                                        )
+                                        mcpTokenCopied = true
+                                    },
+                                    modifier = Modifier.testTag("copy_mcp_token_button")
+                                ) {
+                                    Text(if (mcpTokenCopied) "Copied" else "Copy")
+                                }
+                            }
+                        }
+                    }
+                }
             }
         },
         confirmButton = {
             Button(
                 onClick = {
+                    val parsedPort = mcpPortText.toIntOrNull()?.coerceIn(1024, 65535) ?: initial.mcpPort
                     onSave(
                         EngineSettings(
                             maxScreenshotsPerMinute = maxShotsPerMin,
@@ -279,7 +353,9 @@ fun EngineSettingsDialog(
                             maxTokenBudgetPerSession = maxTokenBudget,
                             maxCostBudgetUsd = maxCostBudget,
                             githubRepoUrl = githubRepoUrl.trim(),
-                            jiraBaseUrl = jiraBaseUrl.trim()
+                            jiraBaseUrl = jiraBaseUrl.trim(),
+                            mcpBridgeEnabled = mcpBridgeEnabled,
+                            mcpPort = parsedPort
                         )
                     )
                 },

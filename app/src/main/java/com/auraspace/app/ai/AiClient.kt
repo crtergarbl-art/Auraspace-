@@ -125,11 +125,16 @@ class AiClient {
                 throw IllegalStateException(missingCreds)
             }
 
+            val activeSecrets = listOf(profile.apiKey, profile.accountId).filter { it.isNotBlank() }
+            val safeUiTree = ObservationRedactor.sanitizeUiNodes(uiTree, activeSecrets)
             val systemPrompt = buildSystemPrompt(profile)
             val toolPrompt = AuraToolCatalog.buildToolSystemPrompt(
                 profile.persona.ifBlank { AiProfile.DEFAULT_QA_PERSONA }
             )
-            val userPrompt = buildUserPrompt(goal, targetName, stepIndex, uiTree, recentHistory, screenshotNote, fewShotHints)
+            val userPrompt = ObservationRedactor.redact(
+                buildUserPrompt(goal, targetName, stepIndex, safeUiTree, recentHistory, screenshotNote, fewShotHints),
+                activeSecrets
+            )
             val useVision = profile.visionEnabled && screenshotJpeg != null && screenshotJpeg.isNotEmpty()
             val imageBase64 = if (useVision) {
                 Base64.encodeToString(screenshotJpeg, Base64.NO_WRAP)
@@ -154,9 +159,15 @@ class AiClient {
             }
 
             if (profile.provider == AiProvider.ANTHROPIC) {
-                val rawText = callAnthropic(cleanBaseUrl, profile, systemPrompt, userPrompt, imageBase64)
                 return@withContext Result.success(
-                    ToolTurnOutcome(decision = parseDecision(rawText), executedViaTool = false)
+                    callAnthropicWithTools(
+                        baseUrl = cleanBaseUrl,
+                        profile = profile,
+                        systemPrompt = toolPrompt,
+                        userPrompt = userPrompt,
+                        imageBase64 = imageBase64,
+                        toolExecutor = toolExecutor
+                    )
                 )
             }
 
@@ -176,7 +187,8 @@ class AiClient {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
-            Log.e(GEMINI_TOOLS_LOG_TAG, "AI step failed for provider=${profile.provider.name}: ${e.message}", e)
+            val safeMsg = ObservationRedactor.redact(e.message.orEmpty(), listOf(profile.apiKey, profile.accountId))
+            Log.e(GEMINI_TOOLS_LOG_TAG, "AI step failed for provider=${profile.provider.name}: $safeMsg", e)
             Result.failure(e)
         }
     }
@@ -238,16 +250,24 @@ class AiClient {
             recentHistory.takeLast(6).forEach { sb.appendLine("- $it") }
             sb.appendLine()
         }
-        sb.appendLine("Interactive UI Elements (normalized 0..1000):")
+        sb.appendLine("Interactive UI Elements (index-addressed, normalized 0..1000):")
         if (uiTree.isEmpty()) {
-            sb.appendLine("(No DOM/accessibility nodes detected — rely on screenshot if provided)")
+            sb.appendLine("(No DOM/accessibility nodes detected — use read_page or rely on screenshot if provided)")
         } else {
-            uiTree.take(50).forEachIndexed { idx, node ->
-                sb.appendLine("${idx + 1}. [${node.kind}] \"${node.label}\" @ (${node.x}, ${node.y})")
+            uiTree.take(55).forEachIndexed { idx, node ->
+                val nodeIdx = if (node.index >= 0) node.index else idx
+                val meta = buildString {
+                    if (node.resourceId.isNotBlank()) append(" id=${node.resourceId}")
+                    if (node.selector.isNotBlank()) append(" sel=\"${node.selector.take(64)}\"")
+                    if (node.editable) append(" [editable]")
+                    if (node.checked != null) append(" [checked=${node.checked}]")
+                    if (node.href.isNotBlank()) append(" href=${node.href.take(70)}")
+                }
+                sb.appendLine("[$nodeIdx] [${node.kind}] \"${node.label}\"$meta @ (${node.x}, ${node.y})")
             }
         }
         sb.appendLine()
-        sb.appendLine("Decide the next single human-like action in strict JSON.")
+        sb.appendLine("Select the best AuraSpace tool call now.")
         return sb.toString()
     }
 
@@ -660,7 +680,7 @@ class AiClient {
                         ToolCallTrace(
                             toolName = fnName,
                             callId = fnId,
-                            argsSummary = AuraToolCatalog.summarizeArgs(argsObj),
+                            argsSummary = AuraToolCatalog.summarizeArgs(argsObj, fnName),
                             handlerStatus = "Parsed (no executor)",
                             usedNativeToolCall = true
                         )
@@ -680,7 +700,7 @@ class AiClient {
 
                 Log.d(
                     GEMINI_TOOLS_LOG_TAG,
-                    "[OpenAI:${profile.provider.name}] Incoming tool_call: name=$fnName, id=$callId, args=${AuraToolCatalog.summarizeArgs(argsObj)}"
+                    "[OpenAI:${profile.provider.name}] Incoming tool_call: name=$fnName, id=$callId, args=${AuraToolCatalog.summarizeArgs(argsObj, fnName)}"
                 )
 
                 val execResult = if (fnName.isBlank()) {
@@ -715,7 +735,7 @@ class AiClient {
                     ToolCallTrace(
                         toolName = fnName,
                         callId = callId,
-                        argsSummary = AuraToolCatalog.summarizeArgs(argsObj),
+                        argsSummary = AuraToolCatalog.summarizeArgs(argsObj, fnName),
                         handlerStatus = execResult.status,
                         usedNativeToolCall = true
                     )
@@ -997,7 +1017,7 @@ class AiClient {
                 val fnArgs = parseSafeArgsObject(fc)
                 Log.d(
                     GEMINI_TOOLS_LOG_TAG,
-                    "[GeminiREST] Parsed functionCall: name=$fnName, id=${fnId ?: "none"}, thoughtSig=${hasThoughtSignatureList.first()}, args=${AuraToolCatalog.summarizeArgs(fnArgs)}"
+                    "[GeminiREST] Parsed functionCall: name=$fnName, id=${fnId ?: "none"}, thoughtSig=${hasThoughtSignatureList.first()}, args=${AuraToolCatalog.summarizeArgs(fnArgs, fnName)}"
                 )
                 return ToolTurnOutcome(
                     decision = AuraToolCatalog.parseDecisionFromToolArgs(fnName, fnArgs),
@@ -1006,7 +1026,7 @@ class AiClient {
                         ToolCallTrace(
                             toolName = fnName,
                             callId = fnId,
-                            argsSummary = AuraToolCatalog.summarizeArgs(fnArgs),
+                            argsSummary = AuraToolCatalog.summarizeArgs(fnArgs, fnName),
                             handlerStatus = "Parsed (no executor)",
                             usedNativeToolCall = true
                         )
@@ -1032,7 +1052,7 @@ class AiClient {
 
                 Log.d(
                     GEMINI_TOOLS_LOG_TAG,
-                    "[GeminiREST] Incoming functionCall: name=$fnName, id=${fnId ?: "none"}, thoughtSig=$hasThoughtSig, args=${AuraToolCatalog.summarizeArgs(fnArgs)}"
+                    "[GeminiREST] Incoming functionCall: name=$fnName, id=${fnId ?: "none"}, thoughtSig=$hasThoughtSig, args=${AuraToolCatalog.summarizeArgs(fnArgs, fnName)}"
                 )
 
                 val execResult = if (fnName.isBlank()) {
@@ -1057,7 +1077,7 @@ class AiClient {
 
                 Log.d(
                     GEMINI_TOOLS_LOG_TAG,
-                    "[GeminiREST] Handler output for $fnName: ok=${execResult.ok}, status=${execResult.status}, uiChanged=${execResult.uiChanged}, msg=${execResult.message.take(200)}"
+                    "[GeminiREST] Handler output for $fnName: ok=${execResult.ok}, status=${execResult.status}, uiChanged=${execResult.uiChanged}, msg=${ObservationRedactor.redact(execResult.message).take(200)}"
                 )
 
                 val responseObj = JSONObject().apply {
@@ -1072,7 +1092,7 @@ class AiClient {
                     ToolCallTrace(
                         toolName = fnName,
                         callId = fnId,
-                        argsSummary = AuraToolCatalog.summarizeArgs(fnArgs),
+                        argsSummary = AuraToolCatalog.summarizeArgs(fnArgs, fnName),
                         handlerStatus = execResult.status,
                         usedNativeToolCall = true
                     )
@@ -1138,16 +1158,19 @@ class AiClient {
         return JSONObject()
     }
 
-    private fun callAnthropic(
+    private suspend fun callAnthropicWithTools(
         baseUrl: String,
         profile: AiProfile,
         systemPrompt: String,
         userPrompt: String,
-        imageBase64: String?
-    ): String {
-        val url = if (baseUrl.endsWith("/messages")) baseUrl else "$baseUrl/messages"
+        imageBase64: String?,
+        toolExecutor: (suspend (AgentDecision) -> ToolExecutionResult)?
+    ): ToolTurnOutcome {
+        val url = if (baseUrl.endsWith("/messages")) cleanUrl(baseUrl) else "${cleanUrl(baseUrl)}/messages"
+        val model = profile.modelId.ifBlank { profile.provider.defaultModel }
+        val toolsPayload = AuraToolCatalog.buildAnthropicToolsPayload()
 
-        val contentArr = JSONArray().apply {
+        val initialContent = JSONArray().apply {
             if (imageBase64 != null) {
                 put(
                     JSONObject()
@@ -1164,23 +1187,176 @@ class AiClient {
             put(JSONObject().put("type", "text").put("text", userPrompt))
         }
 
-        val bodyJson = JSONObject().apply {
-            put("model", profile.modelId.ifBlank { profile.provider.defaultModel })
-            put("max_tokens", 512)
-            put("temperature", 0.25)
-            put("system", systemPrompt)
-            put(
-                "messages",
-                JSONArray().put(
-                    JSONObject().put("role", "user").put("content", contentArr)
-                )
-            )
+        val messages = JSONArray().apply {
+            put(JSONObject().put("role", "user").put("content", initialContent))
         }
 
+        var alreadyExecutedMutating = false
+        var lastDecision: AgentDecision? = null
+        var lastExecutionResult: ToolExecutionResult? = null
+        var finalModelReply = ""
+        val traces = mutableListOf<ToolCallTrace>()
+
+        for (round in 1..MAX_TOOL_ROUNDS) {
+            val bodyJson = JSONObject().apply {
+                put("model", model)
+                put("max_tokens", 1024)
+                put("temperature", 0.25)
+                put("system", systemPrompt)
+                put("tools", toolsPayload)
+                put("messages", messages)
+            }
+
+            val raw = executeAnthropicPost(url, profile.apiKey.trim(), bodyJson)
+            val obj = JSONObject(raw)
+            val contentArr = obj.optJSONArray("content") ?: JSONArray()
+
+            val textBuilder = StringBuilder()
+            val toolUses = mutableListOf<JSONObject>()
+            for (i in 0 until contentArr.length()) {
+                val block = contentArr.optJSONObject(i) ?: continue
+                when (block.optString("type")) {
+                    "text" -> textBuilder.append(block.optString("text"))
+                    "tool_use" -> toolUses.add(block)
+                }
+            }
+
+            val replyText = textBuilder.toString().trim()
+            if (toolUses.isEmpty()) {
+                finalModelReply = replyText
+                if (lastDecision != null) {
+                    return ToolTurnOutcome(
+                        decision = lastDecision,
+                        executedViaTool = toolExecutor != null,
+                        executionResult = lastExecutionResult,
+                        modelFinalReply = finalModelReply,
+                        traces = traces.toList()
+                    )
+                }
+                val fallbackDecision = runCatching { parseDecision(replyText) }.getOrElse {
+                    AgentDecision(
+                        thought = replyText.ifBlank { "Anthropic returned no tool_use block." },
+                        action = AgentActionType.WAIT,
+                        durationMs = 600L
+                    )
+                }
+                if (toolExecutor != null) {
+                    val res = toolExecutor(fallbackDecision)
+                    traces.add(
+                        ToolCallTrace(
+                            toolName = fallbackDecision.action.name.lowercase(),
+                            callId = null,
+                            argsSummary = "(text-fallback)",
+                            handlerStatus = res.status,
+                            modelReply = replyText,
+                            usedNativeToolCall = false
+                        )
+                    )
+                    return ToolTurnOutcome(
+                        decision = fallbackDecision,
+                        executedViaTool = true,
+                        executionResult = res,
+                        modelFinalReply = replyText,
+                        traces = traces.toList()
+                    )
+                }
+                return ToolTurnOutcome(
+                    decision = fallbackDecision,
+                    executedViaTool = false,
+                    modelFinalReply = replyText,
+                    traces = traces.toList()
+                )
+            }
+
+            if (toolExecutor == null) {
+                val first = toolUses.first()
+                val fnName = first.optString("name", "wait")
+                val callId = first.optString("id").takeIf { it.isNotBlank() }
+                val argsObj = first.optJSONObject("input") ?: JSONObject()
+                return ToolTurnOutcome(
+                    decision = AuraToolCatalog.parseDecisionFromToolArgs(fnName, argsObj),
+                    executedViaTool = false,
+                    traces = listOf(
+                        ToolCallTrace(
+                            toolName = fnName,
+                            callId = callId,
+                            argsSummary = AuraToolCatalog.summarizeArgs(argsObj, fnName),
+                            handlerStatus = "Parsed (no executor)",
+                            usedNativeToolCall = true
+                        )
+                    )
+                )
+            }
+
+            // Append assistant's tool_use message block verbatim
+            messages.put(JSONObject().put("role", "assistant").put("content", contentArr))
+
+            val toolResultBlocks = JSONArray()
+            for (tu in toolUses) {
+                val callId = tu.optString("id", "tool_${round}_${toolResultBlocks.length()}")
+                val fnName = tu.optString("name").trim()
+                val argsObj = tu.optJSONObject("input") ?: JSONObject()
+
+                Log.d(
+                    GEMINI_TOOLS_LOG_TAG,
+                    "[Anthropic] Incoming tool_use: name=$fnName, id=$callId, args=${AuraToolCatalog.summarizeArgs(argsObj, fnName)}"
+                )
+
+                val execResult = if (fnName.isBlank()) {
+                    ToolExecutionResult(ok = false, status = "Error", message = "Empty tool name.")
+                } else {
+                    val decision = AuraToolCatalog.parseDecisionFromToolArgs(fnName, argsObj)
+                    val isMutating = AuraToolCatalog.isMutatingAction(fnName)
+                    if (alreadyExecutedMutating && isMutating) {
+                        ToolExecutionResult(
+                            ok = false,
+                            status = "Deferred",
+                            message = "A screen action already ran this step. Summarize result or call report_bug/done."
+                        )
+                    } else {
+                        val realResult = toolExecutor(decision)
+                        if (isMutating) alreadyExecutedMutating = true
+                        lastDecision = decision
+                        lastExecutionResult = realResult
+                        realResult
+                    }
+                }
+
+                toolResultBlocks.put(
+                    JSONObject()
+                        .put("type", "tool_result")
+                        .put("tool_use_id", callId)
+                        .put("content", AuraToolCatalog.toRestResponseObject(execResult).toString())
+                )
+                traces.add(
+                    ToolCallTrace(
+                        toolName = fnName,
+                        callId = callId,
+                        argsSummary = AuraToolCatalog.summarizeArgs(argsObj, fnName),
+                        handlerStatus = execResult.status,
+                        usedNativeToolCall = true
+                    )
+                )
+            }
+            messages.put(JSONObject().put("role", "user").put("content", toolResultBlocks))
+        }
+
+        val finalDecision = lastDecision
+            ?: throw IllegalStateException("Anthropic finished tool rounds without returning an action.")
+        return ToolTurnOutcome(
+            decision = finalDecision,
+            executedViaTool = true,
+            executionResult = lastExecutionResult,
+            modelFinalReply = finalModelReply,
+            traces = traces.toList()
+        )
+    }
+
+    private fun executeAnthropicPost(url: String, apiKey: String, bodyJson: JSONObject): String {
         val request = Request.Builder()
             .url(url)
             .addHeader("Content-Type", "application/json")
-            .addHeader("x-api-key", profile.apiKey.trim())
+            .addHeader("x-api-key", apiKey)
             .addHeader("anthropic-version", "2023-06-01")
             .post(bodyJson.toString().toRequestBody(jsonMediaType))
             .build()
@@ -1194,18 +1370,11 @@ class AiClient {
                     message = "Anthropic HTTP ${response.code}: ${extractErrorMessage(raw)}"
                 )
             }
-            val obj = JSONObject(raw)
-            val content = obj.getJSONArray("content")
-            return buildString {
-                for (i in 0 until content.length()) {
-                    val block = content.getJSONObject(i)
-                    if (block.optString("type") == "text") {
-                        append(block.optString("text"))
-                    }
-                }
-            }
+            return raw
         }
     }
+
+    private fun cleanUrl(url: String): String = url.trim().trimEnd('/')
 
     private fun parseDecision(rawText: String): AgentDecision {
         val cleaned = rawText
@@ -1221,26 +1390,16 @@ class AiClient {
             "Model did not return valid JSON: ${cleaned.take(120)}"
         }
         val json = JSONObject(cleaned.substring(start, end + 1))
-
-        return AgentDecision(
-            thought = json.optString("thought", "").trim(),
-            action = AgentActionType.fromRaw(json.optString("action", "wait")),
-            x = json.optDouble("x", 500.0).toFloat().coerceIn(0f, 1000f),
-            y = json.optDouble("y", 500.0).toFloat().coerceIn(0f, 1000f),
-            x2 = json.optDouble("x2", 500.0).toFloat().coerceIn(0f, 1000f),
-            y2 = json.optDouble("y2", 250.0).toFloat().coerceIn(0f, 1000f),
-            text = json.optString("text", ""),
-            durationMs = json.optLong("durationMs", 350L).coerceIn(50L, 4000L),
-            bugSeverity = json.optString("bugSeverity", "medium"),
-            bugSummary = json.optString("bugSummary", "")
-        )
+        val actionName = json.optString("action", "wait")
+        return AuraToolCatalog.parseDecisionFromToolArgs(actionName, json)
     }
 
     private fun extractErrorMessage(raw: String): String {
-        return runCatching {
+        val extracted = runCatching {
             val obj = JSONObject(raw)
             obj.optJSONObject("error")?.optString("message")?.takeIf { it.isNotBlank() }
                 ?: raw.take(160)
         }.getOrDefault(raw.take(160))
+        return ObservationRedactor.redact(extracted)
     }
 }

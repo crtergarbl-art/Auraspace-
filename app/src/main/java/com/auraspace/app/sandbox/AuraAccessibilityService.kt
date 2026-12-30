@@ -15,6 +15,7 @@ import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+import com.auraspace.app.ai.ObservationRedactor
 import com.auraspace.app.model.UiNodeSummary
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -193,8 +194,14 @@ class AuraAccessibilityService : AccessibilityService() {
         val rect = Rect()
         node.getBoundsInScreen(rect)
         if (!rect.isEmpty && node.isVisibleToUser) {
-            val resIdHint = node.viewIdResourceName?.substringAfterLast('/')?.take(24).orEmpty()
-            val label = (node.text ?: node.contentDescription ?: resIdHint).toString().trim().take(80)
+            val resIdHint = node.viewIdResourceName?.substringAfterLast('/')?.take(36).orEmpty()
+            val rawText = (node.text ?: node.contentDescription ?: resIdHint).toString().trim()
+            val isSecret = node.isPassword || ObservationRedactor.isSensitiveFieldHint(resIdHint, rawText)
+            val label = if (isSecret && (node.isEditable || node.isPassword)) {
+                "[REDACTED_SECRET]"
+            } else {
+                ObservationRedactor.redact(rawText).take(80)
+            }
             if (node.isClickable || node.isEditable || node.isScrollable || label.isNotBlank()) {
                 val cx = (rect.exactCenterX() / screenW * 1000f).toInt().coerceIn(0, 1000)
                 val cy = (rect.exactCenterY() / screenH * 1000f).toInt().coerceIn(0, 1000)
@@ -212,7 +219,12 @@ class AuraAccessibilityService : AccessibilityService() {
                             kind = kind,
                             x = cx,
                             y = cy,
-                            bounds = "${rect.left},${rect.top},${rect.right},${rect.bottom}"
+                            bounds = "${rect.left},${rect.top},${rect.right},${rect.bottom}",
+                            index = out.size,
+                            resourceId = resIdHint,
+                            clickable = node.isClickable,
+                            editable = node.isEditable,
+                            checked = if (node.isCheckable) node.isChecked else null
                         )
                     )
                 }
@@ -222,6 +234,192 @@ class AuraAccessibilityService : AccessibilityService() {
             if (out.size >= MAX_NODES) break
             collectNodes(node.getChild(i), screenW, screenH, out, seenKeys)
         }
+    }
+
+    fun extractVisiblePageText(maxChars: Int = 2400): Pair<String, String> {
+        val lines = LinkedHashSet<String>()
+        fun walkText(n: AccessibilityNodeInfo?) {
+            if (n == null || lines.sumOf { it.length } >= maxChars) return
+            if (n.isVisibleToUser) {
+                val resId = n.viewIdResourceName?.substringAfterLast('/').orEmpty()
+                val text = if (n.isPassword) {
+                    "[REDACTED]"
+                } else {
+                    (n.text ?: n.contentDescription)?.toString()?.trim().orEmpty()
+                }
+                if (text.isNotBlank() && !ObservationRedactor.isSensitiveFieldHint(resId)) {
+                    lines.add(ObservationRedactor.redact(text.take(180)))
+                }
+            }
+            for (i in 0 until n.childCount) {
+                walkText(n.getChild(i))
+            }
+        }
+        for (root in getInteractiveRoots()) {
+            walkText(root)
+        }
+        val body = lines.joinToString("\n").take(maxChars)
+        val lower = body.lowercase()
+        val alert = buildString {
+            if ("verify you are human" in lower || "captcha" in lower || "i'm not a robot" in lower) {
+                append("CAPTCHA / human verification screen detected. ")
+            }
+            if ("session expired" in lower || "log in again" in lower || "sign in to continue" in lower) {
+                append("Session login prompt detected.")
+            }
+        }.trim()
+        return body to alert
+    }
+
+    suspend fun clickElement(index: Int, resourceId: String, label: String): Pair<Boolean, String> {
+        val nodes = extractUiNodes()
+        val matchedSummary = resolveSummaryNode(nodes, index, resourceId, label, preferEditable = false)
+        val targetResId = resourceId.trim().ifBlank { matchedSummary?.resourceId.orEmpty() }
+        val targetLabel = label.trim().ifBlank { matchedSummary?.label.orEmpty() }
+
+        for (root in getInteractiveRoots()) {
+            val match = findNodeByResIdOrLabel(root, targetResId, targetLabel, requireEditable = false)
+            if (match != null && performClickWalkingUp(match)) {
+                return true to "Clicked accessibility node \"${targetLabel.ifBlank { targetResId }}\""
+            }
+        }
+        if (matchedSummary != null) {
+            val ok = performHumanTap(matchedSummary.x.toFloat(), matchedSummary.y.toFloat())
+            return ok to if (ok) {
+                "Tapped element \"${matchedSummary.label}\" @ (${matchedSummary.x},${matchedSummary.y})"
+            } else {
+                "Failed to tap element \"${matchedSummary.label}\""
+            }
+        }
+        return false to "Element not found (index=$index, id=$resourceId, label=$label)"
+    }
+
+    suspend fun fillField(
+        index: Int,
+        resourceId: String,
+        label: String,
+        text: String,
+        submit: Boolean = false
+    ): Pair<Boolean, String> {
+        val nodes = extractUiNodes()
+        val matchedSummary = resolveSummaryNode(nodes, index, resourceId, label, preferEditable = true)
+        val targetResId = resourceId.trim().ifBlank { matchedSummary?.resourceId.orEmpty() }
+        val targetLabel = label.trim().ifBlank { matchedSummary?.label.orEmpty() }
+
+        for (root in getInteractiveRoots()) {
+            val match = findNodeByResIdOrLabel(root, targetResId, targetLabel, requireEditable = true)
+                ?: findNodeByResIdOrLabel(root, targetResId, targetLabel, requireEditable = false)
+            if (match != null) {
+                match.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                match.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                if (setTextOnNode(match, text)) {
+                    if (submit && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        match.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+                    }
+                    return true to "Filled field${if (submit) " & submitted" else ""}"
+                }
+            }
+        }
+
+        if (matchedSummary != null) {
+            val ok = typeTextAt(matchedSummary.x.toFloat(), matchedSummary.y.toFloat(), text)
+            return ok to if (ok) {
+                "Typed into \"${matchedSummary.label}\" @ (${matchedSummary.x},${matchedSummary.y})"
+            } else {
+                "Failed typing into \"${matchedSummary.label}\""
+            }
+        }
+        return false to "Editable field not found (index=$index, id=$resourceId, label=$label)"
+    }
+
+    fun handleAlertDialog(accept: Boolean): Pair<Boolean, String> {
+        val targets = if (accept) {
+            listOf("allow", "ok", "accept", "continue", "confirm", "yes", "agree", "enable", "while using the app")
+        } else {
+            listOf("cancel", "deny", "dismiss", "decline", "no", "not now", "close", "don't allow")
+        }
+        for (root in getInteractiveRoots()) {
+            for (keyword in targets) {
+                val match = findNodeByResIdOrLabel(root, "", keyword, requireEditable = false)
+                if (match != null && performClickWalkingUp(match)) {
+                    return true to "Dialog button \"$keyword\" clicked"
+                }
+            }
+        }
+        if (!accept && pressBack()) {
+            return true to "Dismissed dialog with Back"
+        }
+        return false to "No matching dialog button found"
+    }
+
+    suspend fun waitForContent(expectedText: String, timeoutMs: Long = 5000L): Pair<Boolean, String> {
+        val clean = expectedText.trim().lowercase()
+        val deadline = System.currentTimeMillis() + timeoutMs.coerceIn(400L, 10_000L)
+        while (System.currentTimeMillis() < deadline) {
+            val nodes = extractUiNodes()
+            if (clean.isEmpty()) {
+                if (nodes.isNotEmpty()) return true to "UI ready (${nodes.size} visible elements)"
+            } else {
+                val (visibleText, _) = extractVisiblePageText(3000)
+                if (clean in visibleText.lowercase() || nodes.any { clean in it.label.lowercase() }) {
+                    return true to "Found expected text '$expectedText'"
+                }
+            }
+            delay(350L)
+        }
+        return false to "Timed out waiting for '${expectedText.ifBlank { "UI content" }}'"
+    }
+
+    private fun resolveSummaryNode(
+        nodes: List<UiNodeSummary>,
+        index: Int,
+        resourceId: String,
+        label: String,
+        preferEditable: Boolean
+    ): UiNodeSummary? {
+        if (index in nodes.indices) return nodes[index]
+        if (resourceId.isNotBlank()) {
+            nodes.firstOrNull { it.resourceId.equals(resourceId, ignoreCase = true) }?.let { return it }
+        }
+        if (label.isNotBlank()) {
+            val needle = label.trim().lowercase()
+            val pool = if (preferEditable) nodes.filter { it.editable }.ifEmpty { nodes } else nodes
+            pool.firstOrNull { it.label.lowercase() == needle }?.let { return it }
+            pool.firstOrNull { needle in it.label.lowercase() }?.let { return it }
+        }
+        return null
+    }
+
+    private fun findNodeByResIdOrLabel(
+        node: AccessibilityNodeInfo?,
+        resourceId: String,
+        label: String,
+        requireEditable: Boolean
+    ): AccessibilityNodeInfo? {
+        if (node == null) return null
+        if (node.isVisibleToUser && (!requireEditable || node.isEditable)) {
+            val nodeRes = node.viewIdResourceName?.substringAfterLast('/').orEmpty()
+            if (resourceId.isNotBlank() && nodeRes.equals(resourceId, ignoreCase = true)) {
+                return node
+            }
+            if (label.isNotBlank()) {
+                val txt = node.text?.toString()?.trim().orEmpty()
+                val desc = node.contentDescription?.toString()?.trim().orEmpty()
+                val needle = label.trim().lowercase()
+                if (txt.equals(needle, ignoreCase = true) ||
+                    desc.equals(needle, ignoreCase = true) ||
+                    needle in txt.lowercase() ||
+                    needle in desc.lowercase()
+                ) {
+                    return node
+                }
+            }
+        }
+        for (i in 0 until node.childCount) {
+            val found = findNodeByResIdOrLabel(node.getChild(i), resourceId, label, requireEditable)
+            if (found != null) return found
+        }
+        return null
     }
 
     suspend fun performHumanTap(normX: Float, normY: Float, holdMs: Long = 65L): Boolean {

@@ -150,18 +150,21 @@ fun LiveAgentTab(
     val canGoForward by webSandbox.canGoForward.collectAsState()
     val isWebLoading by webSandbox.isLoading.collectAsState()
     val webProgress by webSandbox.loadProgress.collectAsState()
-    var urlInput by remember { mutableStateOf(selectedTarget?.target.orEmpty()) }
-    LaunchedEffect(currentWebUrl, selectedTarget?.id) {
-        val next = if (selectedTarget?.type == SpaceItemType.WEB_APP) {
-            currentWebUrl.ifBlank { selectedTarget.target }
+    val isRunning = snapshot.runState == AgentRunState.RUNNING
+    val isPaused = snapshot.runState == AgentRunState.PAUSED
+    val isActive = isRunning || isPaused
+    val displayedTarget = remember(isActive, snapshot.activeTarget, selectedTarget) {
+        if (isActive && snapshot.activeTarget != null) snapshot.activeTarget else selectedTarget
+    }
+    var urlInput by remember { mutableStateOf(displayedTarget?.target.orEmpty()) }
+    LaunchedEffect(currentWebUrl, displayedTarget?.id) {
+        val next = if (displayedTarget?.type == SpaceItemType.WEB_APP) {
+            currentWebUrl.ifBlank { displayedTarget.target }
         } else {
             ""
         }
         if (next.isNotBlank()) urlInput = next
     }
-    val isRunning = snapshot.runState == AgentRunState.RUNNING
-    val isPaused = snapshot.runState == AgentRunState.PAUSED
-    val isActive = isRunning || isPaused
     val activeSessionsCount = remember(sessions) {
         sessions.count { it.runState == AgentRunState.RUNNING || it.runState == AgentRunState.PAUSED }
     }
@@ -188,7 +191,7 @@ fun LiveAgentTab(
                 .background(Color.Black)
         ) {
             SandboxPreviewSurface(
-                selectedTarget = selectedTarget,
+                selectedTarget = displayedTarget,
                 isActive = isActive,
                 isRunning = isRunning,
                 snapshot = snapshot,
@@ -599,7 +602,7 @@ fun LiveAgentTab(
                         }
                     }
 
-                    if (selectedTarget?.type == SpaceItemType.WEB_APP) {
+                    if (displayedTarget?.type == SpaceItemType.WEB_APP) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier
@@ -663,7 +666,7 @@ fun LiveAgentTab(
                                 )
                             }
                             IconButton(
-                                onClick = { onOpenUrlExternally(urlInput.ifBlank { selectedTarget.target }) },
+                                onClick = { onOpenUrlExternally(urlInput.ifBlank { displayedTarget.target }) },
                                 modifier = Modifier.testTag("webview_open_external_button")
                             ) {
                                 Icon(
@@ -684,7 +687,7 @@ fun LiveAgentTab(
                     }
 
                     SandboxPreviewSurface(
-                        selectedTarget = selectedTarget,
+                        selectedTarget = displayedTarget,
                         isActive = isActive,
                         isRunning = isRunning,
                         snapshot = snapshot,
@@ -746,6 +749,39 @@ fun LiveAgentTab(
                     .fillMaxWidth()
                     .testTag("goal_prompt_input")
             )
+        }
+
+        // Multi-App Stack & Task Notes compact bar
+        if (snapshot.appStackNames.isNotEmpty() || snapshot.taskNotes.isNotEmpty()) {
+            item {
+                Surface(
+                    shape = MaterialTheme.shapes.medium,
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth().testTag("multi_app_context_bar")
+                ) {
+                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        if (snapshot.appStackNames.isNotEmpty()) {
+                            Text(
+                                text = "APP STACK: ${snapshot.appStackNames.joinToString(" -> ")} -> ${displayedTarget?.name ?: "Current"}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        if (snapshot.taskNotes.isNotEmpty()) {
+                            Text(
+                                text = "NOTES: " + snapshot.taskNotes.entries.take(4).joinToString(" • ") { "${it.key}=${it.value.take(24)}" },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
         }
 
         // Live Element Inspector (shows exact DOM / UI tree nodes seen by AI)

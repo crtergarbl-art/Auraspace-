@@ -17,11 +17,11 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 const val GEMINI_TOOLS_LOG_TAG = "AuraGeminiTools"
-const val MAX_TOOL_ROUNDS = 3
+const val MAX_TOOL_ROUNDS = 5
 
 /**
  * Result returned by executing a real AuraSpace tool handler.
- * Sent back to Gemini inside `functionResponse.response`.
+ * Sent back to the model inside `functionResponse.response` / `tool_result` / `role="tool"`.
  */
 data class ToolExecutionResult(
     val ok: Boolean,
@@ -60,7 +60,8 @@ data class ToolParamSpec(
 enum class ParamType(val geminiRestType: String) {
     STRING("STRING"),
     NUMBER("NUMBER"),
-    INTEGER("INTEGER")
+    INTEGER("INTEGER"),
+    BOOLEAN("BOOLEAN")
 }
 
 data class AuraToolSpec(
@@ -71,17 +72,19 @@ data class AuraToolSpec(
 )
 
 /**
- * Single source of truth for all AuraSpace Gemini tool declarations.
- * Produces strictly valid JSON Schema payloads for both:
+ * Single source of truth for all AuraSpace tool declarations across:
  * 1. Gemini v1beta REST API (`tools[].functionDeclarations[]`)
  * 2. Firebase AI Logic Kotlin SDK (`Tool.functionDeclarations(...)`)
+ * 3. OpenAI Chat Completions (`tools[].function`)
+ * 4. Anthropic Messages API (`tools[].input_schema`)
+ * 5. Model Context Protocol (`tools/list` -> `inputSchema`)
  */
 object AuraToolCatalog {
 
     private val thoughtParam = ToolParamSpec(
         name = "thought",
         type = ParamType.STRING,
-        description = "Brief reasoning about what is visible on screen and why this tool is called.",
+        description = "Brief reasoning about what is observed on screen and why this tool is called.",
         required = true
     )
 
@@ -120,10 +123,190 @@ object AuraToolCatalog {
         required = false
     )
 
+    private val indexParam = ToolParamSpec(
+        name = "index",
+        type = ParamType.INTEGER,
+        description = "0-based element index from Interactive UI Elements.",
+        required = false
+    )
+
+    private val selectorParam = ToolParamSpec(
+        name = "selector",
+        type = ParamType.STRING,
+        description = "CSS selector (Web) or Android view resourceId.",
+        required = false
+    )
+
+    private val labelParam = ToolParamSpec(
+        name = "label",
+        type = ParamType.STRING,
+        description = "Visible text, content description, or placeholder matching the target element.",
+        required = false
+    )
+
     val specs: List<AuraToolSpec> = listOf(
         AuraToolSpec(
+            name = "read_page",
+            description = "Inspect the active webpage DOM or app screen text, ready state, open tabs, dialogs, and security/session alerts.",
+            params = listOf(thoughtParam),
+            isMutatingScreenAction = false
+        ),
+        AuraToolSpec(
+            name = "extract_links",
+            description = "Extract visible links, URLs, and clickable navigation destinations on the current webpage or screen.",
+            params = listOf(thoughtParam),
+            isMutatingScreenAction = false
+        ),
+        AuraToolSpec(
+            name = "click_element",
+            description = "Prefer this over raw tap: click a button, link, tab, or control using its element index, selector/resourceId, or visible label.",
+            params = listOf(indexParam, selectorParam, labelParam, thoughtParam)
+        ),
+        AuraToolSpec(
+            name = "fill_field",
+            description = "Prefer this over type_text: focus an input field by index, selector/resourceId, or label, enter text, and optionally submit.",
+            params = listOf(
+                indexParam,
+                selectorParam,
+                labelParam,
+                ToolParamSpec(
+                    name = "text",
+                    type = ParamType.STRING,
+                    description = "Text to type into the input field.",
+                    required = true
+                ),
+                ToolParamSpec(
+                    name = "submit",
+                    type = ParamType.BOOLEAN,
+                    description = "True to press Enter / submit the form after typing.",
+                    required = false
+                ),
+                thoughtParam
+            )
+        ),
+        AuraToolSpec(
+            name = "open_link",
+            description = "Open an HTTP/HTTPS URL or deep link ONLY inside its matching registered AuraSpace website or installed app. Unregistered domains/apps are blocked.",
+            params = listOf(
+                ToolParamSpec(
+                    name = "url",
+                    type = ParamType.STRING,
+                    description = "Destination HTTP/HTTPS URL or registered app link.",
+                    required = true
+                ),
+                thoughtParam
+            )
+        ),
+        AuraToolSpec(
+            name = "switch_app",
+            description = "Switch control to another registered app or website by name, package name, or URL, pushing the current app onto the return stack.",
+            params = listOf(
+                ToolParamSpec(
+                    name = "target",
+                    type = ParamType.STRING,
+                    description = "Registered app name, URL, or package identifier.",
+                    required = true
+                ),
+                thoughtParam
+            )
+        ),
+        AuraToolSpec(
+            name = "return_to_previous_app",
+            description = "Return directly to the previous registered app or website on the multi-app workflow stack.",
+            params = listOf(thoughtParam)
+        ),
+        AuraToolSpec(
+            name = "navigate",
+            description = "Navigate backward, forward, reload, or return home inside the active WebView or Android app.",
+            params = listOf(
+                ToolParamSpec(
+                    name = "direction",
+                    type = ParamType.STRING,
+                    description = "Navigation action to perform.",
+                    required = true,
+                    enumValues = listOf("back", "forward", "reload", "home")
+                ),
+                thoughtParam
+            )
+        ),
+        AuraToolSpec(
+            name = "manage_tabs_or_dialog",
+            description = "Inspect or switch/close WebView tabs, or accept/dismiss an active alert/confirm/prompt/permission dialog.",
+            params = listOf(
+                ToolParamSpec(
+                    name = "action",
+                    type = ParamType.STRING,
+                    description = "Tab or dialog operation.",
+                    required = true,
+                    enumValues = listOf("list_tabs", "switch_tab", "close_tab", "accept_dialog", "dismiss_dialog", "prompt_dialog")
+                ),
+                ToolParamSpec(
+                    name = "tabIndex",
+                    type = ParamType.INTEGER,
+                    description = "0-based tab index for switch_tab or close_tab.",
+                    required = false
+                ),
+                ToolParamSpec(
+                    name = "text",
+                    type = ParamType.STRING,
+                    description = "Optional input text when answering a JS prompt dialog.",
+                    required = false
+                ),
+                thoughtParam
+            )
+        ),
+        AuraToolSpec(
+            name = "wait_for_content",
+            description = "Wait dynamically until expected text or CSS selector appears on screen or page load completes.",
+            params = listOf(
+                ToolParamSpec(
+                    name = "expectedText",
+                    type = ParamType.STRING,
+                    description = "Text or CSS selector to wait for (optional; empty waits for page load complete).",
+                    required = false
+                ),
+                durationParam,
+                thoughtParam
+            ),
+            isMutatingScreenAction = false
+        ),
+        AuraToolSpec(
+            name = "verify_state",
+            description = "Verify that an expected text, URL fragment, or UI change is actually visible before proceeding or finishing.",
+            params = listOf(
+                ToolParamSpec(
+                    name = "expectedText",
+                    type = ParamType.STRING,
+                    description = "Expected visible text, confirmation string, or URL substring to verify.",
+                    required = true
+                ),
+                thoughtParam
+            ),
+            isMutatingScreenAction = false
+        ),
+        AuraToolSpec(
+            name = "record_task_note",
+            description = "Store a key-value workflow note (e.g., task details, extracted order ID, verification result) across app switches.",
+            params = listOf(
+                ToolParamSpec(
+                    name = "key",
+                    type = ParamType.STRING,
+                    description = "Short note key such as 'destination_url', 'task_status', or 'extracted_code'.",
+                    required = true
+                ),
+                ToolParamSpec(
+                    name = "value",
+                    type = ParamType.STRING,
+                    description = "Note content to retain across steps and app switches.",
+                    required = true
+                ),
+                thoughtParam
+            ),
+            isMutatingScreenAction = false
+        ),
+        AuraToolSpec(
             name = "tap",
-            description = "Tap once at normalized screen coordinates (x, y) to open buttons, links, tabs, or dialogs.",
+            description = "Fallback visual coordinate tap at normalized (x, y) when semantic click_element cannot target the control.",
             params = listOf(xParam, yParam, thoughtParam)
         ),
         AuraToolSpec(
@@ -163,7 +346,7 @@ object AuraToolCatalog {
         ),
         AuraToolSpec(
             name = "type_text",
-            description = "Tap an editable field at (x, y) and enter the specified text.",
+            description = "Fallback coordinate text entry: tap (x, y) and type text.",
             params = listOf(
                 xParam,
                 yParam,
@@ -228,7 +411,7 @@ object AuraToolCatalog {
         ),
         AuraToolSpec(
             name = "done",
-            description = "Mark the task or QA session complete once the goal has been achieved.",
+            description = "Mark the task complete ONLY after verifying the final state on screen.",
             params = listOf(thoughtParam),
             isMutatingScreenAction = false
         )
@@ -242,6 +425,11 @@ object AuraToolCatalog {
         val normalized = toolName.trim().lowercase()
         val mapped = AgentActionType.fromRaw(normalized)
         return when (mapped) {
+            AgentActionType.READ_PAGE,
+            AgentActionType.EXTRACT_LINKS,
+            AgentActionType.WAIT_FOR_CONTENT,
+            AgentActionType.VERIFY_STATE,
+            AgentActionType.RECORD_TASK_NOTE,
             AgentActionType.CAPTURE_MOMENT,
             AgentActionType.REPORT_BUG,
             AgentActionType.DONE -> false
@@ -251,8 +439,6 @@ object AuraToolCatalog {
 
     /**
      * Strictly valid Gemini v1beta REST `tools` array.
-     * Uses uppercase Schema types (`OBJECT`, `NUMBER`, `INTEGER`, `STRING`), exact `properties`,
-     * exact `required` arrays, and zero unsupported fields (no `$schema`, `additionalProperties`, `default`).
      */
     fun buildGeminiRestToolsPayload(): JSONArray {
         val declarations = JSONArray()
@@ -290,33 +476,10 @@ object AuraToolCatalog {
 
     /**
      * Strictly valid OpenAI Chat Completions `tools` array.
-     * Used across OpenRouter (`openrouter/free`), Groq, Cloudflare Workers AI, GitHub Models,
-     * Hugging Face Router, Cerebras, Ollama, and OpenAI.
      */
     fun buildOpenAiToolsPayload(): JSONArray {
         val tools = JSONArray()
         for (spec in specs) {
-            val propertiesObj = JSONObject()
-            val requiredArr = JSONArray()
-            for (param in spec.params) {
-                val propSchema = JSONObject()
-                    .put("type", param.type.geminiRestType.lowercase())
-                    .put("description", param.description)
-                if (param.enumValues.isNotEmpty() && param.type == ParamType.STRING) {
-                    val enumArr = JSONArray()
-                    param.enumValues.forEach { enumArr.put(it) }
-                    propSchema.put("enum", enumArr)
-                }
-                propertiesObj.put(param.name, propSchema)
-                if (param.required) {
-                    requiredArr.put(param.name)
-                }
-            }
-            val parametersObj = JSONObject()
-                .put("type", "object")
-                .put("properties", propertiesObj)
-                .put("required", requiredArr)
-
             tools.put(
                 JSONObject()
                     .put("type", "function")
@@ -325,11 +488,66 @@ object AuraToolCatalog {
                         JSONObject()
                             .put("name", spec.name)
                             .put("description", spec.description)
-                            .put("parameters", parametersObj)
+                            .put("parameters", buildJsonSchemaObject(spec))
                     )
             )
         }
         return tools
+    }
+
+    /**
+     * Strictly valid Anthropic Messages API `tools` array (`input_schema`).
+     */
+    fun buildAnthropicToolsPayload(): JSONArray {
+        val tools = JSONArray()
+        for (spec in specs) {
+            tools.put(
+                JSONObject()
+                    .put("name", spec.name)
+                    .put("description", spec.description)
+                    .put("input_schema", buildJsonSchemaObject(spec))
+            )
+        }
+        return tools
+    }
+
+    /**
+     * Model Context Protocol (`tools/list`) tool descriptor array (`inputSchema`).
+     */
+    fun buildMcpToolsPayload(): JSONArray {
+        val tools = JSONArray()
+        for (spec in specs) {
+            tools.put(
+                JSONObject()
+                    .put("name", spec.name)
+                    .put("description", spec.description)
+                    .put("inputSchema", buildJsonSchemaObject(spec))
+            )
+        }
+        return tools
+    }
+
+    private fun buildJsonSchemaObject(spec: AuraToolSpec): JSONObject {
+        val propertiesObj = JSONObject()
+        val requiredArr = JSONArray()
+        for (param in spec.params) {
+            val propSchema = JSONObject()
+                .put("type", param.type.geminiRestType.lowercase())
+                .put("description", param.description)
+            if (param.enumValues.isNotEmpty() && param.type == ParamType.STRING) {
+                val enumArr = JSONArray()
+                param.enumValues.forEach { enumArr.put(it) }
+                propSchema.put("enum", enumArr)
+            }
+            propertiesObj.put(param.name, propSchema)
+            if (param.required) {
+                requiredArr.put(param.name)
+            }
+        }
+        return JSONObject()
+            .put("type", "object")
+            .put("properties", propertiesObj)
+            .put("required", requiredArr)
     }
 
     /**
@@ -347,6 +565,7 @@ object AuraToolCatalog {
                     )
                     param.type == ParamType.NUMBER -> Schema.double(description = param.description)
                     param.type == ParamType.INTEGER -> Schema.integer(description = param.description)
+                    param.type == ParamType.BOOLEAN -> Schema.boolean(description = param.description)
                     else -> Schema.string(description = param.description)
                 }
                 if (!param.required) {
@@ -364,13 +583,13 @@ object AuraToolCatalog {
     }
 
     /**
-     * System instruction listing all available AuraSpace tools and guiding exact tool-call behavior.
+     * System instruction guiding the autonomous Observe -> Plan -> Act -> Verify execution loop.
      */
     fun buildToolSystemPrompt(persona: String?): String {
         val cleanPersona = persona?.trim().orEmpty()
         val toolSummary = specs.joinToString("\n") { "- ${it.name}: ${it.description}" }
         return buildString {
-            appendLine("You are AuraSpace AI, an autonomous Android app and web QA/automation agent operating apps like a human user.")
+            appendLine("You are AuraSpace AI, an autonomous multi-app Web & Android task execution engine.")
             if (cleanPersona.isNotEmpty()) {
                 appendLine("Persona: $cleanPersona")
             }
@@ -378,24 +597,33 @@ object AuraToolCatalog {
             appendLine("Available AuraSpace Tools (invoke using native function calls, never fake JSON in plain text):")
             appendLine(toolSummary)
             appendLine()
-            appendLine("Rules:")
-            appendLine("- All screen coordinates (x, y, x2, y2) MUST be normalized between 0 and 1000, where (0,0) is top-left and (1000,1000) is bottom-right.")
-            appendLine("- On every turn, call the single best AuraSpace tool to inspect, interact with, or control the active app/webview (including popups, permission dialogs, and sheets).")
-            appendLine("- For text entry, always call type_text with the target field's (x, y) and the exact text string.")
-            appendLine("- Use capture_moment only when you specifically need a fresh screenshot of a visual transition.")
-            appendLine("- Use report_bug when you observe a visual or functional defect, providing bugSeverity and bugSummary.")
-            appendLine("- Call done when the user's goal is accomplished.")
-            appendLine("- After receiving a functionResponse confirming that a screen action ran, reply briefly with a clear status summary (do NOT repeat the same screen action in the same turn). Only call report_bug or done immediately if warranted by the result.")
+            appendLine("Execution Protocol (Observe -> Plan -> Act -> Verify):")
+            appendLine("1. TARGETING PRIORITY: Prefer click_element and fill_field (using element index, selector/resourceId, or label) over raw tap/type_text coordinates. Only fall back to tap/type_text (0..1000) when no element matches.")
+            appendLine("2. MULTI-APP WORKFLOWS: Use read_page / extract_links to inspect tasks and destination URLs. Use record_task_note to save key context before calling open_link or switch_app to enter another registered app/site, then call return_to_previous_app once the sub-task is verified.")
+            appendLine("3. REGISTERED BOUNDARY: Only open websites or apps registered in AuraSpace. If open_link or switch_app reports a target is blocked/unregistered, adapt without forcing unregistered navigation.")
+            appendLine("4. RELIABILITY & WAITING: Use wait_for_content after navigation or form submission when UI is still loading. Never repeat the exact same failed action twice—scroll, inspect with read_page, or navigate back instead.")
+            appendLine("5. SECURITY & RESTRICTIONS: Never attempt to bypass CAPTCHAs, anti-bot walls, or 2FA challenges—pause and report clearly. Never expose passwords or tokens.")
+            appendLine("6. VERIFICATION: Call verify_state to confirm outcome on screen before calling done. After receiving a tool result confirming a mutating screen action ran, summarize briefly or finish without repeating the same screen mutation.")
         }.trim()
     }
 
     /**
      * Safely parses a tool call's JSON arguments into an `AgentDecision`, tolerating missing
-     * optional arguments or numeric values serialized as strings.
+     * optional arguments or numeric/boolean values serialized as strings.
      */
     fun parseDecisionFromToolArgs(toolName: String, args: JSONObject?): AgentDecision {
         val safeArgs = args ?: JSONObject()
         val action = AgentActionType.fromRaw(toolName)
+        val urlOrTarget = safeArgs.optString("url", "")
+            .ifBlank { safeArgs.optString("target", "") }
+            .ifBlank { safeArgs.optString("targetUrlOrApp", "") }
+            .trim()
+        val noteVal = safeArgs.optString("value", "")
+        val resolvedText = safeArgs.optString("text", "").ifBlank { noteVal }
+        val resolvedDirection = safeArgs.optString("direction", "")
+            .ifBlank { safeArgs.optString("action", "") }
+            .trim()
+
         return AgentDecision(
             thought = safeArgs.optString("thought", "").trim(),
             action = action,
@@ -403,11 +631,20 @@ object AuraToolCatalog {
             y = safeArgs.optFloatSafe("y", 500f).coerceIn(0f, 1000f),
             x2 = safeArgs.optFloatSafe("x2", 500f).coerceIn(0f, 1000f),
             y2 = safeArgs.optFloatSafe("y2", 250f).coerceIn(0f, 1000f),
-            text = safeArgs.optString("text", ""),
+            text = resolvedText,
             durationMs = safeArgs.optLongSafe("durationMs", if (action == AgentActionType.WAIT) 800L else 350L)
-                .coerceIn(50L, 4000L),
+                .coerceIn(50L, 10_000L),
             bugSeverity = safeArgs.optString("bugSeverity", "medium").ifBlank { "medium" },
-            bugSummary = safeArgs.optString("bugSummary", "").trim()
+            bugSummary = safeArgs.optString("bugSummary", "").trim(),
+            elementIndex = safeArgs.optIntSafe("index", -1),
+            selector = safeArgs.optString("selector", "").trim(),
+            elementLabel = safeArgs.optString("label", "").trim(),
+            targetUrlOrApp = urlOrTarget,
+            direction = resolvedDirection,
+            submit = safeArgs.optBooleanSafe("submit", false),
+            noteKey = safeArgs.optString("key", "").trim(),
+            expectedText = safeArgs.optString("expectedText", "").trim(),
+            tabIndex = safeArgs.optIntSafe("tabIndex", -1)
         )
     }
 
@@ -420,6 +657,8 @@ object AuraToolCatalog {
                     is JsonPrimitive -> {
                         if (value.isString) {
                             jsonObj.put(key, value.content)
+                        } else if (value.content == "true" || value.content == "false") {
+                            jsonObj.put(key, value.content.toBoolean())
                         } else {
                             value.content.toDoubleOrNull()?.let { jsonObj.put(key, it) }
                                 ?: jsonObj.put(key, value.content)
@@ -436,9 +675,9 @@ object AuraToolCatalog {
         put("ok", result.ok)
         put("status", result.status)
         put("uiChanged", result.uiChanged)
-        put("message", result.message)
+        put("message", ObservationRedactor.redact(result.message))
         if (result.afterUiSummary.isNotBlank()) {
-            put("afterScreen", result.afterUiSummary.take(800))
+            put("afterScreen", ObservationRedactor.redact(result.afterUiSummary).take(1200))
         }
     }
 
@@ -446,29 +685,30 @@ object AuraToolCatalog {
         put("ok", result.ok)
         put("status", result.status)
         put("uiChanged", result.uiChanged)
-        put("message", result.message)
+        put("message", ObservationRedactor.redact(result.message))
         if (result.afterUiSummary.isNotBlank()) {
-            put("afterScreen", result.afterUiSummary.take(800))
+            put("afterScreen", ObservationRedactor.redact(result.afterUiSummary).take(1200))
         }
     }
 
-    fun summarizeArgs(args: JSONObject?): String {
+    fun summarizeArgs(args: JSONObject?, toolName: String = ""): String {
         if (args == null || args.length() == 0) return "{}"
-        val compact = args.toString()
+        val compact = ObservationRedactor.redactTextForToolLog(toolName, args.toString())
         return if (compact.length > 220) compact.take(217) + "..." else compact
     }
 
     fun logChunked(level: Int, label: String, payload: String) {
+        val safePayload = ObservationRedactor.redact(payload)
         val maxChunk = 3200
-        if (payload.length <= maxChunk) {
-            Log.println(level, GEMINI_TOOLS_LOG_TAG, "$label: $payload")
+        if (safePayload.length <= maxChunk) {
+            Log.println(level, GEMINI_TOOLS_LOG_TAG, "$label: $safePayload")
             return
         }
         var offset = 0
         var part = 1
-        while (offset < payload.length) {
-            val end = (offset + maxChunk).coerceAtMost(payload.length)
-            Log.println(level, GEMINI_TOOLS_LOG_TAG, "$label [part $part]: ${payload.substring(offset, end)}")
+        while (offset < safePayload.length) {
+            val end = (offset + maxChunk).coerceAtMost(safePayload.length)
+            Log.println(level, GEMINI_TOOLS_LOG_TAG, "$label [part $part]: ${safePayload.substring(offset, end)}")
             offset = end
             part++
         }
@@ -484,12 +724,33 @@ object AuraToolCatalog {
         }
     }
 
+    private fun JSONObject.optIntSafe(key: String, default: Int): Int {
+        if (!has(key) || isNull(key)) return default
+        val raw = opt(key)
+        return when (raw) {
+            is Number -> raw.toInt()
+            is String -> raw.trim().toDoubleOrNull()?.toInt() ?: default
+            else -> default
+        }
+    }
+
     private fun JSONObject.optLongSafe(key: String, default: Long): Long {
         if (!has(key) || isNull(key)) return default
         val raw = opt(key)
         return when (raw) {
             is Number -> raw.toLong()
             is String -> raw.trim().toDoubleOrNull()?.toLong() ?: default
+            else -> default
+        }
+    }
+
+    private fun JSONObject.optBooleanSafe(key: String, default: Boolean): Boolean {
+        if (!has(key) || isNull(key)) return default
+        val raw = opt(key)
+        return when (raw) {
+            is Boolean -> raw
+            is String -> raw.trim().equals("true", ignoreCase = true)
+            is Number -> raw.toInt() != 0
             else -> default
         }
     }

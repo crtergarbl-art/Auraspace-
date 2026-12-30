@@ -48,7 +48,9 @@ class SpacePreferences(context: Context) {
                 maxTokenBudgetPerSession = obj.optInt("maxTokenBudgetPerSession", 50_000).coerceIn(2_000, 500_000),
                 maxCostBudgetUsd = obj.optDouble("maxCostBudgetUsd", 0.50).toFloat().coerceIn(0.05f, 25f),
                 githubRepoUrl = obj.optString("githubRepoUrl", ""),
-                jiraBaseUrl = obj.optString("jiraBaseUrl", "")
+                jiraBaseUrl = obj.optString("jiraBaseUrl", ""),
+                mcpBridgeEnabled = obj.optBoolean("mcpBridgeEnabled", false),
+                mcpPort = obj.optInt("mcpPort", 3847).coerceIn(1024, 65535)
             )
         }.getOrDefault(EngineSettings())
     }
@@ -68,6 +70,8 @@ class SpacePreferences(context: Context) {
             put("maxCostBudgetUsd", settings.maxCostBudgetUsd.toDouble())
             put("githubRepoUrl", settings.githubRepoUrl)
             put("jiraBaseUrl", settings.jiraBaseUrl)
+            put("mcpBridgeEnabled", settings.mcpBridgeEnabled)
+            put("mcpPort", settings.mcpPort)
         }
         prefs.edit().putString(KEY_ENGINE_SETTINGS, obj.toString()).apply()
     }
@@ -78,6 +82,9 @@ class SpacePreferences(context: Context) {
             return
         }
         val histArr = JSONArray().apply { cp.recentHistory.takeLast(8).forEach { put(it) } }
+        val stackArr = JSONArray().apply { cp.appStackIds.forEach { put(it) } }
+        val planArr = JSONArray().apply { cp.taskPlan.take(10).forEach { put(it) } }
+        val notesObj = JSONObject().apply { cp.taskNotes.forEach { (k, v) -> put(k, v) } }
         val obj = JSONObject().apply {
             put("targetId", cp.targetId)
             put("targetName", cp.targetName)
@@ -92,6 +99,9 @@ class SpacePreferences(context: Context) {
             put("tokensUsed", cp.tokensUsed)
             put("costUsd", cp.costUsd.toDouble())
             put("savedAtMs", cp.savedAtMs)
+            put("appStackIds", stackArr)
+            put("taskNotes", notesObj)
+            put("taskPlan", planArr)
         }
         prefs.edit().putString(KEY_CHECKPOINT, obj.toString()).apply()
     }
@@ -101,6 +111,12 @@ class SpacePreferences(context: Context) {
         return runCatching {
             val obj = JSONObject(raw)
             val histArr = obj.optJSONArray("recentHistory") ?: JSONArray()
+            val stackArr = obj.optJSONArray("appStackIds") ?: JSONArray()
+            val planArr = obj.optJSONArray("taskPlan") ?: JSONArray()
+            val notesObj = obj.optJSONObject("taskNotes")
+            val notesMap = buildMap<String, String> {
+                notesObj?.keys()?.forEach { k -> put(k, notesObj.optString(k)) }
+            }
             com.auraspace.app.model.ActiveSessionCheckpoint(
                 targetId = obj.optString("targetId"),
                 targetName = obj.optString("targetName"),
@@ -115,7 +131,10 @@ class SpacePreferences(context: Context) {
                 recentHistory = List(histArr.length()) { histArr.optString(it) },
                 tokensUsed = obj.optInt("tokensUsed", 0),
                 costUsd = obj.optDouble("costUsd", 0.0).toFloat(),
-                savedAtMs = obj.optLong("savedAtMs", 0L)
+                savedAtMs = obj.optLong("savedAtMs", 0L),
+                appStackIds = List(stackArr.length()) { stackArr.optString(it) },
+                taskNotes = notesMap,
+                taskPlan = List(planArr.length()) { planArr.optString(it) }
             )
         }.getOrNull()
     }
@@ -746,6 +765,22 @@ class SpacePreferences(context: Context) {
         String(cipher.doFinal(ciphertext), Charsets.UTF_8)
     }.getOrDefault("")
 
+    fun getOrCreateMcpToken(): String {
+        val existingEnc = prefs.getString(KEY_MCP_TOKEN_ENC, null)
+        if (!existingEnc.isNullOrBlank()) {
+            val decrypted = decryptSecret(existingEnc)
+            if (decrypted.isNotBlank()) return decrypted
+        }
+        val bytes = ByteArray(24)
+        java.security.SecureRandom().nextBytes(bytes)
+        val token = "aura_mcp_" + Base64.encodeToString(bytes, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+        val enc = encryptSecret(token)
+        if (enc.isNotBlank()) {
+            prefs.edit().putString(KEY_MCP_TOKEN_ENC, enc).apply()
+        }
+        return token
+    }
+
     companion object {
         private const val PREFS_NAME = "auraspace_prefs"
         private const val KEY_ENGINE_SETTINGS = "engine_settings"
@@ -758,6 +793,7 @@ class SpacePreferences(context: Context) {
         private const val KEY_CHECKPOINT = "active_checkpoint"
         private const val KEY_TRAJECTORIES = "trajectory_memories"
         private const val KEY_CUSTOM_TEMPLATES = "custom_templates"
+        private const val KEY_MCP_TOKEN_ENC = "mcp_token_enc"
         private const val MAX_REPORTS = 40
         private const val MAX_SCRIPTS = 40
         private const val MAX_BASELINES = 25

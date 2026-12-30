@@ -7,16 +7,21 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.os.Handler
 import android.os.Looper
+import android.os.Message
 import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.JsPromptResult
+import android.webkit.JsResult
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import com.auraspace.app.ai.ObservationRedactor
 import com.auraspace.app.model.UiNodeSummary
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -34,6 +39,54 @@ import java.net.URI
 import kotlin.coroutines.resume
 import kotlin.random.Random
 
+enum class WebNavigationVerdict {
+    ALLOW,
+    BLOCK
+}
+
+data class WebNavigationCheck(
+    val verdict: WebNavigationVerdict,
+    val reason: String = ""
+)
+
+data class PendingWebDialog(
+    val type: String, // alert, confirm, prompt
+    val message: String,
+    val defaultValue: String = "",
+    private val jsResult: JsResult
+) {
+    fun resolve(accept: Boolean, promptInput: String = "") {
+        runCatching {
+            if (jsResult is JsPromptResult) {
+                if (accept) jsResult.confirm(promptInput) else jsResult.cancel()
+            } else {
+                if (accept) jsResult.confirm() else jsResult.cancel()
+            }
+        }
+    }
+}
+
+data class WebLinkEntry(
+    val label: String,
+    val href: String,
+    val x: Int,
+    val y: Int
+)
+
+data class WebPageSnapshot(
+    val url: String,
+    val title: String,
+    val readyState: String,
+    val textContent: String,
+    val tabCount: Int,
+    val activeTabIndex: Int,
+    val pendingDialogSummary: String = "",
+    val blockedNavigationUrl: String = "",
+    val lastHttpErrorCode: Int? = null,
+    val securityOrSessionAlert: String = "",
+    val links: List<WebLinkEntry> = emptyList()
+)
+
 class WebSandboxManager(appContext: Context) {
 
     private val contextWrapper = MutableContextWrapper(appContext.applicationContext)
@@ -41,6 +94,23 @@ class WebSandboxManager(appContext: Context) {
 
     @Volatile
     private var webView: WebView? = null
+
+    private val managedTabs = mutableListOf<WebView>()
+    private var activeTabIdx = 0
+
+    @Volatile
+    private var pendingDialog: PendingWebDialog? = null
+
+    @Volatile
+    private var navigationPolicy: ((String) -> WebNavigationCheck)? = null
+
+    @Volatile
+    var lastBlockedNavigation: String = ""
+        private set
+
+    @Volatile
+    var lastHttpErrorCode: Int? = null
+        private set
 
     private val _currentUrl = MutableStateFlow("")
     val currentUrl: StateFlow<String> = _currentUrl.asStateFlow()
@@ -63,6 +133,15 @@ class WebSandboxManager(appContext: Context) {
     private val _lastFrame = MutableStateFlow<Bitmap?>(null)
     val lastFrame: StateFlow<Bitmap?> = _lastFrame.asStateFlow()
 
+    fun setNavigationPolicy(policy: ((String) -> WebNavigationCheck)?) {
+        navigationPolicy = policy
+    }
+
+    fun clearNavigationDiagnostics() {
+        lastBlockedNavigation = ""
+        lastHttpErrorCode = null
+    }
+
     @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
     fun obtainWebView(hostContext: Context? = null): WebView {
         check(Looper.myLooper() == Looper.getMainLooper()) {
@@ -71,6 +150,16 @@ class WebSandboxManager(appContext: Context) {
         hostContext?.let { contextWrapper.baseContext = it }
         webView?.let { return it }
 
+        val created = createConfiguredWebView()
+        managedTabs.clear()
+        managedTabs.add(created)
+        activeTabIdx = 0
+        webView = created
+        return created
+    }
+
+    @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
+    private fun createConfiguredWebView(): WebView {
         return WebView(contextWrapper).apply {
             isFocusable = true
             isFocusableInTouchMode = true
@@ -82,7 +171,8 @@ class WebSandboxManager(appContext: Context) {
             settings.setSupportZoom(true)
             settings.builtInZoomControls = true
             settings.displayZoomControls = false
-            settings.javaScriptCanOpenWindowsAutomatically = false
+            settings.setSupportMultipleWindows(true)
+            settings.javaScriptCanOpenWindowsAutomatically = true
             settings.mediaPlaybackRequiresUserGesture = false
             settings.allowFileAccess = false
             settings.allowContentAccess = false
@@ -107,12 +197,29 @@ class WebSandboxManager(appContext: Context) {
                     view: WebView?,
                     request: WebResourceRequest?
                 ): Boolean {
+                    val reqUrl = request?.url?.toString().orEmpty()
                     val scheme = request?.url?.scheme?.lowercase()
-                    return scheme != "http" && scheme != "https"
+                    if (scheme != "http" && scheme != "https") {
+                        lastBlockedNavigation = reqUrl
+                        return true
+                    }
+                    if (request.isForMainFrame) {
+                        val policy = navigationPolicy
+                        if (policy != null) {
+                            val check = policy(reqUrl)
+                            if (check.verdict == WebNavigationVerdict.BLOCK) {
+                                lastBlockedNavigation = "$reqUrl (${check.reason})"
+                                return true
+                            }
+                        }
+                    }
+                    lastBlockedNavigation = ""
+                    return false
                 }
 
                 override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                     _isLoading.value = true
+                    lastHttpErrorCode = null
                     url?.let { _currentUrl.value = it }
                     updateNavState(view)
                 }
@@ -123,6 +230,17 @@ class WebSandboxManager(appContext: Context) {
                     url?.let { _currentUrl.value = it }
                     view?.title?.let { _pageTitle.value = it }
                     updateNavState(view)
+                    runCatching { CookieManager.getInstance().flush() }
+                }
+
+                override fun onReceivedHttpError(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                    errorResponse: WebResourceResponse?
+                ) {
+                    if (request?.isForMainFrame == true) {
+                        lastHttpErrorCode = errorResponse?.statusCode
+                    }
                 }
             }
 
@@ -135,10 +253,121 @@ class WebSandboxManager(appContext: Context) {
                     _loadProgress.value = newProgress
                     updateNavState(view)
                 }
+
+                override fun onJsAlert(
+                    view: WebView?,
+                    url: String?,
+                    message: String?,
+                    result: JsResult?
+                ): Boolean {
+                    if (result == null) return false
+                    pendingDialog?.resolve(accept = false)
+                    pendingDialog = PendingWebDialog(
+                        type = "alert",
+                        message = message.orEmpty(),
+                        jsResult = result
+                    )
+                    return true
+                }
+
+                override fun onJsConfirm(
+                    view: WebView?,
+                    url: String?,
+                    message: String?,
+                    result: JsResult?
+                ): Boolean {
+                    if (result == null) return false
+                    pendingDialog?.resolve(accept = false)
+                    pendingDialog = PendingWebDialog(
+                        type = "confirm",
+                        message = message.orEmpty(),
+                        jsResult = result
+                    )
+                    return true
+                }
+
+                override fun onJsPrompt(
+                    view: WebView?,
+                    url: String?,
+                    message: String?,
+                    defaultValue: String?,
+                    result: JsPromptResult?
+                ): Boolean {
+                    if (result == null) return false
+                    pendingDialog?.resolve(accept = false)
+                    pendingDialog = PendingWebDialog(
+                        type = "prompt",
+                        message = message.orEmpty(),
+                        defaultValue = defaultValue.orEmpty(),
+                        jsResult = result
+                    )
+                    return true
+                }
+
+                override fun onCreateWindow(
+                    view: WebView?,
+                    isDialog: Boolean,
+                    isUserGesture: Boolean,
+                    resultMsg: Message?
+                ): Boolean {
+                    val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                    val popupWeb = createConfiguredWebView()
+                    managedTabs.add(popupWeb)
+                    val prevParent = webView?.parent as? ViewGroup
+                    val lp = webView?.layoutParams ?: ViewGroup.LayoutParams(OFFSCREEN_WIDTH, OFFSCREEN_HEIGHT)
+                    if (prevParent != null) {
+                        prevParent.removeView(webView)
+                        popupWeb.layoutParams = lp
+                        prevParent.addView(popupWeb)
+                    } else {
+                        popupWeb.layoutParams = ViewGroup.LayoutParams(OFFSCREEN_WIDTH, OFFSCREEN_HEIGHT)
+                    }
+                    activeTabIdx = managedTabs.lastIndex
+                    webView = popupWeb
+                    transport.webView = popupWeb
+                    resultMsg.sendToTarget()
+                    updateNavState(popupWeb)
+                    return true
+                }
+
+                override fun onCloseWindow(window: WebView?) {
+                    val target = window ?: return
+                    val idx = managedTabs.indexOf(target)
+                    if (idx >= 0 && managedTabs.size > 1) {
+                        closeTabOnMain(idx)
+                    }
+                }
             }
 
             layoutParams = ViewGroup.LayoutParams(OFFSCREEN_WIDTH, OFFSCREEN_HEIGHT)
-        }.also { webView = it }
+        }
+    }
+
+    private fun closeTabOnMain(idx: Int): Boolean {
+        if (idx !in managedTabs.indices || managedTabs.size <= 1) return false
+        val closing = managedTabs.removeAt(idx)
+        val hostParent = closing.parent as? ViewGroup
+        val lp = closing.layoutParams
+        hostParent?.removeView(closing)
+        runCatching {
+            closing.stopLoading()
+            closing.loadUrl("about:blank")
+            closing.removeAllViews()
+            closing.destroy()
+        }
+        val nextIdx = (idx - 1).coerceIn(0, managedTabs.lastIndex)
+        activeTabIdx = nextIdx
+        val nextView = managedTabs[nextIdx]
+        webView = nextView
+        if (hostParent != null) {
+            (nextView.parent as? ViewGroup)?.removeView(nextView)
+            if (lp != null) nextView.layoutParams = lp
+            hostParent.addView(nextView)
+        }
+        _currentUrl.value = nextView.url.orEmpty()
+        _pageTitle.value = nextView.title.orEmpty()
+        updateNavState(nextView)
+        return true
     }
 
     private fun updateNavState(view: WebView?) {
@@ -148,6 +377,12 @@ class WebSandboxManager(appContext: Context) {
 
     fun loadUrlNow(rawUrl: String): Boolean {
         val normalized = normalizeHttpUrl(rawUrl) ?: return false
+        val policyCheck = navigationPolicy?.invoke(normalized)
+        if (policyCheck?.verdict == WebNavigationVerdict.BLOCK) {
+            lastBlockedNavigation = "$normalized (${policyCheck.reason})"
+            return false
+        }
+        lastBlockedNavigation = ""
         mainHandler.post {
             val view = obtainWebView()
             view.loadUrl(normalized)
@@ -183,6 +418,7 @@ class WebSandboxManager(appContext: Context) {
 
     fun detachFromHost(appContext: Context) {
         val action: () -> Unit = {
+            runCatching { CookieManager.getInstance().flush() }
             webView?.let { view ->
                 (view.parent as? ViewGroup)?.removeView(view)
                 contextWrapper.baseContext = appContext.applicationContext
@@ -197,9 +433,13 @@ class WebSandboxManager(appContext: Context) {
 
     fun destroy() {
         val action: () -> Unit = {
-            val view = webView
+            pendingDialog?.resolve(accept = false)
+            pendingDialog = null
+            runCatching { CookieManager.getInstance().flush() }
+            val allViews = if (managedTabs.isNotEmpty()) managedTabs.toList() else listOfNotNull(webView)
+            managedTabs.clear()
             webView = null
-            if (view != null) {
+            for (view in allViews) {
                 (view.parent as? ViewGroup)?.removeView(view)
                 runCatching {
                     view.stopLoading()
@@ -217,8 +457,14 @@ class WebSandboxManager(appContext: Context) {
         }
     }
 
-    suspend fun loadUrl(rawUrl: String) {
-        val normalized = normalizeHttpUrl(rawUrl) ?: return
+    suspend fun loadUrl(rawUrl: String): Boolean {
+        val normalized = normalizeHttpUrl(rawUrl) ?: return false
+        val policyCheck = navigationPolicy?.invoke(normalized)
+        if (policyCheck?.verdict == WebNavigationVerdict.BLOCK) {
+            lastBlockedNavigation = "$normalized (${policyCheck.reason})"
+            return false
+        }
+        lastBlockedNavigation = ""
         withContext(Dispatchers.Main) {
             val view = obtainWebView()
             if (view.url != normalized) {
@@ -227,7 +473,107 @@ class WebSandboxManager(appContext: Context) {
             _currentUrl.value = normalized
             updateNavState(view)
         }
-        delay(1200L)
+        waitForPageStable(timeoutMs = 4500L)
+        return true
+    }
+
+    suspend fun waitForPageStable(timeoutMs: Long = 4500L): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs.coerceIn(500L, 12_000L)
+        delay(220L)
+        while (System.currentTimeMillis() < deadline) {
+            val loading = _isLoading.value
+            val ready = withContext(Dispatchers.Main) {
+                val view = obtainWebView()
+                evaluateJs(view, "(function(){ return document.readyState || ''; })()")
+            }?.trim('"') == "complete"
+            if (!loading && ready) {
+                delay(200L)
+                return true
+            }
+            delay(200L)
+        }
+        return false
+    }
+
+    suspend fun waitForContent(textOrSelector: String, timeoutMs: Long = 5000L): Pair<Boolean, String> {
+        val cleanTarget = textOrSelector.trim()
+        val deadline = System.currentTimeMillis() + timeoutMs.coerceIn(400L, 10_000L)
+        while (System.currentTimeMillis() < deadline) {
+            if (cleanTarget.isEmpty()) {
+                if (waitForPageStable(1500L)) {
+                    return true to "Page finished loading: ${_currentUrl.value}"
+                }
+            } else {
+                val matched = withContext(Dispatchers.Main) {
+                    val view = obtainWebView()
+                    val quoted = JSONObject.quote(cleanTarget)
+                    val js = """
+                        (function() {
+                          const q = $quoted;
+                          let bySel = false;
+                          try { if (document.querySelector(q)) bySel = true; } catch (e) {}
+                          if (bySel) return 'selector';
+                          const txt = (document.body && document.body.innerText) ? document.body.innerText : '';
+                          if (txt.toLowerCase().includes(q.toLowerCase())) return 'text';
+                          return '';
+                        })();
+                    """.trimIndent()
+                    evaluateJs(view, js)?.trim('"').orEmpty()
+                }
+                if (matched.isNotEmpty()) {
+                    return true to "Matched $matched '$cleanTarget' on ${_currentUrl.value}"
+                }
+            }
+            delay(300L)
+        }
+        return false to "Timed out after ${timeoutMs}ms waiting for '${cleanTarget.ifBlank { "page load" }}'"
+    }
+
+    suspend fun listTabs(): List<Pair<Int, String>> = withContext(Dispatchers.Main) {
+        obtainWebView()
+        managedTabs.mapIndexed { idx, wv ->
+            idx to (wv.title?.takeIf { it.isNotBlank() } ?: wv.url.orEmpty().ifBlank { "Tab ${idx + 1}" })
+        }
+    }
+
+    suspend fun switchTab(index: Int): Boolean = withContext(Dispatchers.Main) {
+        obtainWebView()
+        if (index !in managedTabs.indices) return@withContext false
+        if (index == activeTabIdx) return@withContext true
+        val prev = webView
+        val next = managedTabs[index]
+        val parent = prev?.parent as? ViewGroup
+        val lp = prev?.layoutParams
+        if (parent != null && prev != null) {
+            parent.removeView(prev)
+            (next.parent as? ViewGroup)?.removeView(next)
+            if (lp != null) next.layoutParams = lp
+            parent.addView(next)
+        }
+        activeTabIdx = index
+        webView = next
+        _currentUrl.value = next.url.orEmpty()
+        _pageTitle.value = next.title.orEmpty()
+        updateNavState(next)
+        true
+    }
+
+    suspend fun closeTab(index: Int): Boolean = withContext(Dispatchers.Main) {
+        obtainWebView()
+        val targetIdx = if (index < 0) activeTabIdx else index
+        closeTabOnMain(targetIdx)
+    }
+
+    fun getPendingDialogSummary(): String {
+        val dlg = pendingDialog ?: return ""
+        return "[${dlg.type.uppercase()}] ${ObservationRedactor.redact(dlg.message).take(160)}"
+    }
+
+    fun resolvePendingDialog(accept: Boolean, promptInput: String = ""): Boolean {
+        val dlg = pendingDialog ?: return false
+        pendingDialog = null
+        dlg.resolve(accept, promptInput)
+        return true
     }
 
     suspend fun captureScreenJpeg(quality: Int = 72): ByteArray? = withContext(Dispatchers.Main) {
@@ -263,25 +609,61 @@ class WebSandboxManager(appContext: Context) {
         ensureMeasured(view)
         val script = """
             (function() {
-              const els = document.querySelectorAll('a, button, input, textarea, select, [role="button"]');
+              const sel = 'a[href], button, input, textarea, select, [contenteditable="true"], [role="button"], [role="link"], [role="tab"], [role="menuitem"], [role="checkbox"], [role="switch"], summary';
+              const els = document.querySelectorAll(sel);
               const vw = Math.max(window.innerWidth, 1);
               const vh = Math.max(window.innerHeight, 1);
               const out = [];
+              function buildSelector(el) {
+                if (el.id) return '#' + CSS.escape(el.id);
+                const testId = el.getAttribute('data-testid') || el.getAttribute('data-test');
+                if (testId) return '[data-testid="' + testId.replace(/"/g, '\\"') + '"]';
+                const name = el.getAttribute('name');
+                if (name) return el.tagName.toLowerCase() + '[name="' + name.replace(/"/g, '\\"') + '"]';
+                const aria = el.getAttribute('aria-label');
+                if (aria && aria.length < 48) return el.tagName.toLowerCase() + '[aria-label="' + aria.replace(/"/g, '\\"') + '"]';
+                let path = [];
+                let cur = el;
+                while (cur && cur.nodeType === 1 && path.length < 4) {
+                  let tag = cur.tagName.toLowerCase();
+                  if (cur.id) { path.unshift('#' + CSS.escape(cur.id)); break; }
+                  let idx = 1;
+                  let sib = cur.previousElementSibling;
+                  while (sib) { if (sib.tagName === cur.tagName) idx++; sib = sib.previousElementSibling; }
+                  path.unshift(tag + ':nth-of-type(' + idx + ')');
+                  cur = cur.parentElement;
+                }
+                return path.join(' > ');
+              }
               for (const el of els) {
                 const r = el.getBoundingClientRect();
                 if (r.width < 6 || r.height < 6) continue;
                 if (r.bottom < 0 || r.right < 0 || r.top > vh || r.left > vw) continue;
                 const style = window.getComputedStyle(el);
                 if (style.visibility === 'hidden' || style.display === 'none' || parseFloat(style.opacity) === 0) continue;
-                const rawLabel = (el.innerText || el.value || el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('name') || el.tagName).trim().replace(/\s+/g, ' ');
+                const tag = el.tagName.toLowerCase();
+                const inputType = (el.getAttribute('type') || '').toLowerCase();
+                const isSecret = inputType === 'password' || (el.getAttribute('autocomplete') || '').includes('password');
+                const valPreview = isSecret ? '[REDACTED]' : (el.value || '');
+                const rawLabel = (el.innerText || valPreview || el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('name') || tag).trim().replace(/\s+/g, ' ');
                 const cx = Math.round(((r.left + r.width / 2) / vw) * 1000);
                 const cy = Math.round(((r.top + r.height / 2) / vh) * 1000);
+                const isEditable = tag === 'input' || tag === 'textarea' || tag === 'select' || el.isContentEditable;
+                const href = el.href ? String(el.href).slice(0, 240) : '';
+                const checked = ('checked' in el && (inputType === 'checkbox' || inputType === 'radio')) ? Boolean(el.checked) : null;
                 out.push({
-                  kind: el.tagName.toLowerCase(),
+                  index: out.length,
+                  kind: inputType ? (tag + '[' + inputType + ']') : tag,
                   label: rawLabel.slice(0, 80),
                   x: Math.max(0, Math.min(1000, cx)),
                   y: Math.max(0, Math.min(1000, cy)),
-                  bounds: Math.round(r.left) + ',' + Math.round(r.top) + ',' + Math.round(r.right) + ',' + Math.round(r.bottom)
+                  bounds: Math.round(r.left) + ',' + Math.round(r.top) + ',' + Math.round(r.right) + ',' + Math.round(r.bottom),
+                  resourceId: (el.id || el.getAttribute('name') || '').slice(0, 48),
+                  selector: buildSelector(el).slice(0, 140),
+                  href: href,
+                  clickable: true,
+                  editable: isEditable,
+                  checked: checked
                 });
                 if (out.length >= 60) break;
               }
@@ -295,14 +677,274 @@ class WebSandboxManager(appContext: Context) {
             List(decoded.length()) { i ->
                 val obj = decoded.getJSONObject(i)
                 UiNodeSummary(
-                    kind = obj.optString("kind", "el"),
                     label = obj.optString("label", ""),
+                    kind = obj.optString("kind", "el"),
                     x = obj.optInt("x", 500),
                     y = obj.optInt("y", 500),
-                    bounds = obj.optString("bounds", "")
+                    bounds = obj.optString("bounds", ""),
+                    index = obj.optInt("index", i),
+                    resourceId = obj.optString("resourceId", ""),
+                    selector = obj.optString("selector", ""),
+                    href = obj.optString("href", ""),
+                    clickable = obj.optBoolean("clickable", true),
+                    editable = obj.optBoolean("editable", false),
+                    checked = if (obj.has("checked") && !obj.isNull("checked")) obj.optBoolean("checked") else null
                 )
             }
         }.getOrDefault(emptyList())
+    }
+
+    suspend fun readPageSnapshot(maxChars: Int = 2400): WebPageSnapshot = withContext(Dispatchers.Main) {
+        val view = obtainWebView()
+        ensureMeasured(view)
+        val clamped = maxChars.coerceIn(400, 6000)
+        val script = """
+            (function() {
+              const vw = Math.max(window.innerWidth, 1);
+              const vh = Math.max(window.innerHeight, 1);
+              // Clone body text without exposing password values
+              const pwVals = [];
+              document.querySelectorAll('input[type="password"]').forEach(el => {
+                pwVals.push(el.value);
+              });
+              let text = (document.body && document.body.innerText) ? document.body.innerText.replace(/\s+\n/g, '\n').trim() : '';
+              for (const v of pwVals) { if (v && v.length > 0) text = text.split(v).join('[REDACTED]'); }
+              const links = [];
+              const seenHref = new Set();
+              for (const a of document.querySelectorAll('a[href]')) {
+                const href = String(a.href || '').trim();
+                if (!href || href.startsWith('javascript:') || seenHref.has(href)) continue;
+                seenHref.add(href);
+                const r = a.getBoundingClientRect();
+                const cx = Math.max(0, Math.min(1000, Math.round(((r.left + r.width / 2) / vw) * 1000)));
+                const cy = Math.max(0, Math.min(1000, Math.round(((r.top + r.height / 2) / vh) * 1000)));
+                const lbl = (a.innerText || a.getAttribute('aria-label') || href).trim().replace(/\s+/g, ' ').slice(0, 70);
+                links.push({ label: lbl, href: href.slice(0, 260), x: cx, y: cy });
+                if (links.length >= 25) break;
+              }
+              const lower = text.toLowerCase();
+              const hasCaptcha = Boolean(
+                document.querySelector('iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="turnstile"], .g-recaptcha, .h-captcha, #cf-challenge-running')
+              ) || lower.includes('verify you are human') || lower.includes('unusual traffic') || lower.includes('complete the captcha');
+              const hasLoginWall = lower.includes('session expired') || lower.includes('please log in again') || lower.includes('your session has timed out');
+              return JSON.stringify({
+                url: window.location.href || '',
+                title: document.title || '',
+                readyState: document.readyState || '',
+                textContent: text.slice(0, $clamped),
+                hasCaptcha: hasCaptcha,
+                hasLoginWall: hasLoginWall,
+                links: links
+              });
+            })();
+        """.trimIndent()
+
+        val rawJson = evaluateJs(view, script)
+        val parsed = runCatching {
+            val unquoted = if (rawJson != null && rawJson.startsWith("\"")) {
+                JSONObject("{\"v\":$rawJson}").getString("v")
+            } else {
+                rawJson.orEmpty()
+            }
+            JSONObject(unquoted)
+        }.getOrNull()
+
+        val url = parsed?.optString("url", view.url.orEmpty()).orEmpty()
+        val title = parsed?.optString("title", view.title.orEmpty()).orEmpty()
+        val readyState = parsed?.optString("readyState", "").orEmpty()
+        val rawText = parsed?.optString("textContent", "").orEmpty()
+        val hasCaptcha = parsed?.optBoolean("hasCaptcha", false) == true
+        val hasLoginWall = parsed?.optBoolean("hasLoginWall", false) == true || lastHttpErrorCode == 401
+        val alertMsg = buildString {
+            if (hasCaptcha) append("CAPTCHA / human verification challenge detected. ")
+            if (hasLoginWall) append("Login or expired session detected (HTTP ${lastHttpErrorCode ?: 200}).")
+        }.trim()
+
+        val linksArr = parsed?.optJSONArray("links") ?: JSONArray()
+        val links = List(linksArr.length()) { i ->
+            val lo = linksArr.getJSONObject(i)
+            WebLinkEntry(
+                label = ObservationRedactor.redact(lo.optString("label", "")),
+                href = ObservationRedactor.redact(lo.optString("href", "")),
+                x = lo.optInt("x", 500),
+                y = lo.optInt("y", 500)
+            )
+        }
+
+        WebPageSnapshot(
+            url = url,
+            title = title,
+            readyState = readyState,
+            textContent = ObservationRedactor.redact(rawText),
+            tabCount = managedTabs.size.coerceAtLeast(1),
+            activeTabIndex = activeTabIdx,
+            pendingDialogSummary = getPendingDialogSummary(),
+            blockedNavigationUrl = lastBlockedNavigation,
+            lastHttpErrorCode = lastHttpErrorCode,
+            securityOrSessionAlert = alertMsg,
+            links = links
+        )
+    }
+
+    suspend fun clickElement(index: Int, selector: String, label: String): Pair<Boolean, String> {
+        val nodes = extractDomNodes()
+        val matchedNode = resolveDomNode(nodes, index, selector, label)
+        val effectiveSelector = selector.trim().ifBlank { matchedNode?.selector.orEmpty() }
+        val effectiveLabel = label.trim().ifBlank { matchedNode?.label.orEmpty() }
+
+        if (effectiveSelector.isNotBlank() || effectiveLabel.isNotBlank()) {
+            val jsRes = withContext(Dispatchers.Main) {
+                val view = obtainWebView()
+                val qSel = JSONObject.quote(effectiveSelector)
+                val qLbl = JSONObject.quote(effectiveLabel)
+                val js = """
+                    (function() {
+                      let target = null;
+                      if ($qSel) { try { target = document.querySelector($qSel); } catch (e) {} }
+                      if (!target && $qLbl) {
+                        const needle = $qLbl.toLowerCase();
+                        const els = document.querySelectorAll('a, button, input, [role="button"], [role="link"], [role="tab"], [role="menuitem"]');
+                        for (const el of els) {
+                          const t = (el.innerText || el.value || el.getAttribute('aria-label') || '').trim().toLowerCase();
+                          if (t && (t === needle || t.includes(needle))) { target = el; break; }
+                        }
+                      }
+                      if (!target) return JSON.stringify({ found: false });
+                      target.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
+                      const r = target.getBoundingClientRect();
+                      const vw = Math.max(window.innerWidth, 1);
+                      const vh = Math.max(window.innerHeight, 1);
+                      const cx = Math.max(0, Math.min(1000, Math.round(((r.left + r.width / 2) / vw) * 1000)));
+                      const cy = Math.max(0, Math.min(1000, Math.round(((r.top + r.height / 2) / vh) * 1000)));
+                      target.focus && target.focus();
+                      target.click();
+                      return JSON.stringify({
+                        found: true,
+                        cx: cx,
+                        cy: cy,
+                        tag: target.tagName.toLowerCase(),
+                        text: (target.innerText || target.value || '').trim().slice(0, 50)
+                      });
+                    })();
+                """.trimIndent()
+                val raw = evaluateJs(view, js).orEmpty()
+                runCatching {
+                    val unquoted = if (raw.startsWith("\"")) JSONObject("{\"v\":$raw}").getString("v") else raw
+                    JSONObject(unquoted)
+                }.getOrNull()
+            }
+            if (jsRes?.optBoolean("found", false) == true) {
+                waitForPageStable(timeoutMs = 2200L)
+                val desc = jsRes.optString("text").ifBlank { effectiveLabel.ifBlank { effectiveSelector } }
+                return true to "Clicked DOM ${jsRes.optString("tag", "element")} \"$desc\""
+            }
+        }
+
+        if (matchedNode != null) {
+            performHumanTap(matchedNode.x.toFloat(), matchedNode.y.toFloat())
+            waitForPageStable(timeoutMs = 2000L)
+            return true to "Tapped element \"${matchedNode.label}\" @ (${matchedNode.x},${matchedNode.y})"
+        }
+        return false to "Element not found in DOM (index=$index, selector=$selector, label=$label)"
+    }
+
+    suspend fun fillField(
+        index: Int,
+        selector: String,
+        label: String,
+        text: String,
+        submit: Boolean = false
+    ): Pair<Boolean, String> {
+        val nodes = extractDomNodes()
+        val matchedNode = resolveDomNode(nodes, index, selector, label, preferEditable = true)
+        val effectiveSelector = selector.trim().ifBlank { matchedNode?.selector.orEmpty() }
+        val effectiveLabel = label.trim().ifBlank { matchedNode?.label.orEmpty() }
+
+        val jsRes = withContext(Dispatchers.Main) {
+            val view = obtainWebView()
+            val qSel = JSONObject.quote(effectiveSelector)
+            val qLbl = JSONObject.quote(effectiveLabel)
+            val qVal = JSONObject.quote(text)
+            val js = """
+                (function() {
+                  let el = null;
+                  if ($qSel) { try { el = document.querySelector($qSel); } catch (e) {} }
+                  if (!el && $qLbl) {
+                    const needle = $qLbl.toLowerCase();
+                    for (const cand of document.querySelectorAll('input, textarea, select, [contenteditable="true"]')) {
+                      const hint = (cand.getAttribute('aria-label') || cand.getAttribute('placeholder') || cand.getAttribute('name') || cand.id || '').toLowerCase();
+                      if (hint && (hint === needle || hint.includes(needle))) { el = cand; break; }
+                    }
+                  }
+                  if (!el) return JSON.stringify({ found: false });
+                  el.scrollIntoView({ behavior: 'instant', block: 'center' });
+                  el.focus();
+                  const tag = el.tagName.toLowerCase();
+                  const val = $qVal;
+                  if (tag === 'select') {
+                    for (const opt of el.options) {
+                      if (opt.value === val || opt.text.trim().toLowerCase() === val.toLowerCase()) {
+                        el.value = opt.value;
+                        break;
+                      }
+                    }
+                  } else if ('value' in el) {
+                    const proto = tag === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+                    const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+                    if (setter) setter.call(el, val); else el.value = val;
+                  } else {
+                    el.textContent = val;
+                  }
+                  el.dispatchEvent(new Event('input', { bubbles: true }));
+                  el.dispatchEvent(new Event('change', { bubbles: true }));
+                  if ($submit) {
+                    el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+                    if (el.form) {
+                      if (typeof el.form.requestSubmit === 'function') el.form.requestSubmit();
+                      else el.form.submit();
+                    }
+                  }
+                  return JSON.stringify({ found: true, tag: tag });
+                })();
+            """.trimIndent()
+            val raw = evaluateJs(view, js).orEmpty()
+            runCatching {
+                val unquoted = if (raw.startsWith("\"")) JSONObject("{\"v\":$raw}").getString("v") else raw
+                JSONObject(unquoted)
+            }.getOrNull()
+        }
+
+        if (jsRes?.optBoolean("found", false) == true) {
+            if (submit) waitForPageStable(timeoutMs = 2800L)
+            return true to "Filled DOM ${jsRes.optString("tag", "input")}${if (submit) " and submitted" else ""}"
+        }
+
+        if (matchedNode != null) {
+            typeTextAt(matchedNode.x.toFloat(), matchedNode.y.toFloat(), text)
+            if (submit) waitForPageStable(timeoutMs = 2500L)
+            return true to "Typed via focus at (${matchedNode.x},${matchedNode.y})"
+        }
+        return false to "Input field not found in DOM (index=$index, selector=$selector, label=$label)"
+    }
+
+    private fun resolveDomNode(
+        nodes: List<UiNodeSummary>,
+        index: Int,
+        selector: String,
+        label: String,
+        preferEditable: Boolean = false
+    ): UiNodeSummary? {
+        if (index in nodes.indices) return nodes[index]
+        if (selector.isNotBlank()) {
+            nodes.firstOrNull { it.selector == selector || it.resourceId == selector }?.let { return it }
+        }
+        if (label.isNotBlank()) {
+            val clean = label.trim().lowercase()
+            val pool = if (preferEditable) nodes.filter { it.editable }.ifEmpty { nodes } else nodes
+            pool.firstOrNull { it.label.lowercase() == clean }?.let { return it }
+            pool.firstOrNull { it.label.lowercase().contains(clean) }?.let { return it }
+        }
+        return null
     }
 
     suspend fun performHumanTap(normX: Float, normY: Float, holdMs: Long? = null) {
@@ -426,7 +1068,6 @@ class WebSandboxManager(appContext: Context) {
         normX2: Float,
         normY2: Float
     ) {
-        // Fast human flick (~135ms curved swipe)
         performHumanSwipe(normX1, normY1, normX2, normY2, durationMs = 135L)
     }
 
@@ -563,6 +1204,18 @@ class WebSandboxManager(appContext: Context) {
         val view = obtainWebView()
         if (view.canGoBack()) {
             view.goBack()
+            updateNavState(view)
+            true
+        } else {
+            false
+        }
+    }
+
+    suspend fun goForward(): Boolean = withContext(Dispatchers.Main) {
+        val view = obtainWebView()
+        if (view.canGoForward()) {
+            view.goForward()
+            updateNavState(view)
             true
         } else {
             false

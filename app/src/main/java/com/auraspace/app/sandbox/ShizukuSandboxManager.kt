@@ -8,12 +8,15 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.IBinder
 import android.util.Xml
+import android.view.KeyEvent
 import com.auraspace.app.IAuraShellService
+import com.auraspace.app.ai.ObservationRedactor
 import com.auraspace.app.model.UiNodeSummary
 import com.example.BuildConfig
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -256,6 +259,94 @@ class ShizukuSandboxManager(private val context: Context) {
         runCatching { shellService?.injectKeyEvent(keyCode) ?: false }.getOrDefault(false)
     }
 
+    suspend fun extractVisiblePageText(maxChars: Int = 2400): Pair<String, String> = withContext(Dispatchers.IO) {
+        val nodes = dumpUiNodes()
+        val text = nodes.map { it.label }
+            .filter { it.isNotBlank() && it != "[REDACTED_SECRET]" }
+            .distinct()
+            .joinToString("\n")
+            .take(maxChars)
+        val lower = text.lowercase()
+        val alert = buildString {
+            if ("verify you are human" in lower || "captcha" in lower) {
+                append("CAPTCHA / human verification screen detected. ")
+            }
+            if ("session expired" in lower || "log in again" in lower) {
+                append("Session login prompt detected.")
+            }
+        }.trim()
+        ObservationRedactor.redact(text) to alert
+    }
+
+    suspend fun clickElement(index: Int, resourceId: String, label: String): Pair<Boolean, String> {
+        val nodes = dumpUiNodes()
+        val target = resolveUiNode(nodes, index, resourceId, label, preferEditable = false)
+            ?: return false to "Element not found in Shizuku UI tree"
+        val ok = tap(target.x.toFloat(), target.y.toFloat(), 70)
+        return ok to if (ok) {
+            "Clicked \"${target.label}\" @ (${target.x},${target.y})"
+        } else {
+            "Failed clicking \"${target.label}\""
+        }
+    }
+
+    suspend fun fillField(
+        index: Int,
+        resourceId: String,
+        label: String,
+        text: String,
+        submit: Boolean = false
+    ): Pair<Boolean, String> {
+        val nodes = dumpUiNodes()
+        val target = resolveUiNode(nodes, index, resourceId, label, preferEditable = true)
+            ?: return false to "Editable field not found in Shizuku UI tree"
+        val ok = typeText(target.x.toFloat(), target.y.toFloat(), text)
+        if (ok && submit) {
+            delay(150L)
+            pressKey(KeyEvent.KEYCODE_ENTER)
+        }
+        return ok to if (ok) {
+            "Filled \"${target.label}\"${if (submit) " & submitted" else ""}"
+        } else {
+            "Failed filling \"${target.label}\""
+        }
+    }
+
+    suspend fun waitForContent(expectedText: String, timeoutMs: Long = 5000L): Pair<Boolean, String> {
+        val clean = expectedText.trim().lowercase()
+        val deadline = System.currentTimeMillis() + timeoutMs.coerceIn(400L, 10_000L)
+        while (System.currentTimeMillis() < deadline) {
+            val nodes = dumpUiNodes()
+            if (clean.isEmpty()) {
+                if (nodes.isNotEmpty()) return true to "UI tree loaded (${nodes.size} elements)"
+            } else if (nodes.any { clean in it.label.lowercase() }) {
+                return true to "Found '$expectedText' in UI tree"
+            }
+            delay(400L)
+        }
+        return false to "Timed out waiting for '${expectedText.ifBlank { "UI tree" }}'"
+    }
+
+    private fun resolveUiNode(
+        nodes: List<UiNodeSummary>,
+        index: Int,
+        resourceId: String,
+        label: String,
+        preferEditable: Boolean
+    ): UiNodeSummary? {
+        if (index in nodes.indices) return nodes[index]
+        if (resourceId.isNotBlank()) {
+            nodes.firstOrNull { it.resourceId.equals(resourceId, ignoreCase = true) }?.let { return it }
+        }
+        if (label.isNotBlank()) {
+            val clean = label.trim().lowercase()
+            val pool = if (preferEditable) nodes.filter { it.editable }.ifEmpty { nodes } else nodes
+            pool.firstOrNull { it.label.lowercase() == clean }?.let { return it }
+            pool.firstOrNull { clean in it.label.lowercase() }?.let { return it }
+        }
+        return null
+    }
+
     private fun parseUiAutomatorXml(xml: String): List<UiNodeSummary> = runCatching {
         val parser = Xml.newPullParser()
         parser.setInput(StringReader(xml))
@@ -265,11 +356,22 @@ class ShizukuSandboxManager(private val context: Context) {
             if (event == XmlPullParser.START_TAG && parser.name == "node") {
                 val text = parser.getAttributeValue(null, "text").orEmpty()
                 val desc = parser.getAttributeValue(null, "content-desc").orEmpty()
+                val resId = parser.getAttributeValue(null, "resource-id").orEmpty().substringAfterLast('/').take(36)
                 val clickable = parser.getAttributeValue(null, "clickable") == "true"
+                val isPassword = parser.getAttributeValue(null, "password") == "true"
+                val checkedRaw = parser.getAttributeValue(null, "checked")
+                val checkable = parser.getAttributeValue(null, "checkable") == "true"
                 val className = parser.getAttributeValue(null, "class").orEmpty().substringAfterLast('.')
+                val isEditable = className.contains("EditText", ignoreCase = true) ||
+                    className.contains("AutoComplete", ignoreCase = true)
                 val bounds = parser.getAttributeValue(null, "bounds").orEmpty()
-                val label = (text.ifBlank { desc }).trim().take(80)
-                if (clickable || label.isNotBlank()) {
+                val rawLabel = (text.ifBlank { desc }.ifBlank { resId }).trim()
+                val label = if (isPassword || (isEditable && ObservationRedactor.isSensitiveFieldHint(resId, rawLabel))) {
+                    "[REDACTED_SECRET]"
+                } else {
+                    ObservationRedactor.redact(rawLabel).take(80)
+                }
+                if (clickable || isEditable || label.isNotBlank()) {
                     val match = BOUNDS_REGEX.find(bounds)
                     if (match != null) {
                         val (l, t, r, b) = match.destructured
@@ -277,7 +379,20 @@ class ShizukuSandboxManager(private val context: Context) {
                         val h = displayHeight.coerceAtLeast(1).toFloat()
                         val cx = (((l.toInt() + r.toInt()) / 2f) / w * 1000f).toInt().coerceIn(0, 1000)
                         val cy = (((t.toInt() + b.toInt()) / 2f) / h * 1000f).toInt().coerceIn(0, 1000)
-                        results.add(UiNodeSummary(label = label.ifBlank { className }, kind = className, x = cx, y = cy, bounds = bounds))
+                        results.add(
+                            UiNodeSummary(
+                                label = label.ifBlank { className },
+                                kind = className,
+                                x = cx,
+                                y = cy,
+                                bounds = bounds,
+                                index = results.size,
+                                resourceId = resId,
+                                clickable = clickable,
+                                editable = isEditable,
+                                checked = if (checkable) checkedRaw == "true" else null
+                            )
+                        )
                     }
                 }
             }

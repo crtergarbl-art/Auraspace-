@@ -194,7 +194,7 @@ class FirebaseAiAgentClient {
                 if (bitmap != null) {
                     image(bitmap)
                 }
-                text(userPrompt)
+                text(ObservationRedactor.redact(userPrompt))
             }
 
             // Track state outside the retry lambda so we never re-run a mutating UI tool on failover.
@@ -291,9 +291,10 @@ class FirebaseAiAgentClient {
                 if (toolExecutor == null) {
                     val call = calls.first()
                     val decision = AuraToolCatalog.parseDecisionFromFirebaseArgs(call.name, call.args)
+                    val redactedArgs = ObservationRedactor.redactTextForToolLog(call.name, call.args.toString())
                     Log.d(
                         GEMINI_TOOLS_LOG_TAG,
-                        "[FirebaseAI] Parsed functionCall=${call.name}, id=${call.id ?: "none"}, args=${call.args}"
+                        "[FirebaseAI] Parsed functionCall=${call.name}, id=${call.id ?: "none"}, args=$redactedArgs"
                     )
                     return ToolTurnOutcome(
                         decision = decision,
@@ -302,7 +303,7 @@ class FirebaseAiAgentClient {
                             ToolCallTrace(
                                 toolName = call.name,
                                 callId = call.id,
-                                argsSummary = call.args.toString().take(220),
+                                argsSummary = redactedArgs.take(220),
                                 handlerStatus = "Parsed (no executor)",
                                 usedNativeToolCall = true
                             )
@@ -312,9 +313,10 @@ class FirebaseAiAgentClient {
 
                 val responseParts = mutableListOf<FunctionResponsePart>()
                 for (call: FunctionCallPart in calls) {
+                    val redactedArgs = ObservationRedactor.redactTextForToolLog(call.name, call.args.toString())
                     Log.d(
                         GEMINI_TOOLS_LOG_TAG,
-                        "[FirebaseAI] Incoming functionCall: name=${call.name}, id=${call.id ?: "none"}, args=${call.args}"
+                        "[FirebaseAI] Incoming functionCall: name=${call.name}, id=${call.id ?: "none"}, args=$redactedArgs"
                     )
                     val decision = AuraToolCatalog.parseDecisionFromFirebaseArgs(call.name, call.args)
                     val isMutating = AuraToolCatalog.isMutatingAction(call.name)
@@ -335,7 +337,7 @@ class FirebaseAiAgentClient {
 
                     Log.d(
                         GEMINI_TOOLS_LOG_TAG,
-                        "[FirebaseAI] Handler output for ${call.name}: ok=${execResult.ok}, status=${execResult.status}, uiChanged=${execResult.uiChanged}, msg=${execResult.message.take(200)}"
+                        "[FirebaseAI] Handler output for ${call.name}: ok=${execResult.ok}, status=${execResult.status}, uiChanged=${execResult.uiChanged}, msg=${ObservationRedactor.redact(execResult.message).take(200)}"
                     )
 
                     val responseJson = AuraToolCatalog.toFirebaseResponseObject(execResult)
@@ -350,7 +352,7 @@ class FirebaseAiAgentClient {
                         ToolCallTrace(
                             toolName = call.name,
                             callId = call.id,
-                            argsSummary = call.args.toString().take(220),
+                            argsSummary = redactedArgs.take(220),
                             handlerStatus = execResult.status,
                             usedNativeToolCall = true
                         )

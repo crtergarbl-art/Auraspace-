@@ -118,6 +118,8 @@ class AuraSpaceViewModel(application: Application) : AndroidViewModel(applicatio
         _uiMessage.value = "Updated screenshot & engine policy"
     }
 
+    fun getMcpToken(): String = orchestrator.getMcpToken()
+
     fun purgeScreenshotsNow() {
         orchestrator.purgeAllScreenshotsNow()
         _uiMessage.value = "Deleted all cached screenshots"

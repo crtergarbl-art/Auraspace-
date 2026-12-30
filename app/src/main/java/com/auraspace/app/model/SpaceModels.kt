@@ -188,7 +188,19 @@ enum class AgentActionType {
     CAPTURE_MOMENT,
     WAIT,
     REPORT_BUG,
-    DONE;
+    DONE,
+    CLICK_ELEMENT,
+    FILL_FIELD,
+    OPEN_LINK,
+    SWITCH_APP,
+    RETURN_TO_PREVIOUS_APP,
+    READ_PAGE,
+    EXTRACT_LINKS,
+    NAVIGATE,
+    MANAGE_TABS_DIALOG,
+    WAIT_FOR_CONTENT,
+    VERIFY_STATE,
+    RECORD_TASK_NOTE;
 
     companion object {
         fun fromRaw(raw: String?): AgentActionType {
@@ -208,6 +220,18 @@ enum class AgentActionType {
                 "wait", "sleep" -> WAIT
                 "report_bug", "bug" -> REPORT_BUG
                 "done", "finish", "complete" -> DONE
+                "click_element", "click_dom", "tap_element" -> CLICK_ELEMENT
+                "fill_field", "fill", "type_into_element" -> FILL_FIELD
+                "open_link", "open_url", "goto" -> OPEN_LINK
+                "switch_app", "open_app", "launch_app" -> SWITCH_APP
+                "return_to_previous_app", "return_app", "back_to_previous_app" -> RETURN_TO_PREVIOUS_APP
+                "read_page", "read_screen", "inspect_page" -> READ_PAGE
+                "extract_links", "get_links", "list_links" -> EXTRACT_LINKS
+                "navigate", "browser_navigate" -> NAVIGATE
+                "manage_tabs_or_dialog", "manage_tabs", "handle_dialog" -> MANAGE_TABS_DIALOG
+                "wait_for_content", "wait_for" -> WAIT_FOR_CONTENT
+                "verify_state", "verify" -> VERIFY_STATE
+                "record_task_note", "save_note", "note" -> RECORD_TASK_NOTE
                 else -> WAIT
             }
         }
@@ -224,7 +248,16 @@ data class AgentDecision(
     val text: String = "",
     val durationMs: Long = 350L,
     val bugSeverity: String = "medium",
-    val bugSummary: String = ""
+    val bugSummary: String = "",
+    val elementIndex: Int = -1,
+    val selector: String = "",
+    val elementLabel: String = "",
+    val targetUrlOrApp: String = "",
+    val direction: String = "",
+    val submit: Boolean = false,
+    val noteKey: String = "",
+    val expectedText: String = "",
+    val tabIndex: Int = -1
 )
 
 data class UiNodeSummary(
@@ -232,7 +265,14 @@ data class UiNodeSummary(
     val kind: String,
     val x: Int,
     val y: Int,
-    val bounds: String
+    val bounds: String,
+    val index: Int = 0,
+    val resourceId: String = "",
+    val selector: String = "",
+    val href: String = "",
+    val clickable: Boolean = true,
+    val editable: Boolean = false,
+    val checked: Boolean? = null
 )
 
 enum class BugSeverity(val label: String) {
@@ -394,7 +434,9 @@ data class EngineSettings(
     val maxTokenBudgetPerSession: Int = 50_000,
     val maxCostBudgetUsd: Float = 0.50f,
     val githubRepoUrl: String = "",
-    val jiraBaseUrl: String = ""
+    val jiraBaseUrl: String = "",
+    val mcpBridgeEnabled: Boolean = false,
+    val mcpPort: Int = 3847
 )
 
 data class ActiveSessionCheckpoint(
@@ -410,7 +452,10 @@ data class ActiveSessionCheckpoint(
     val recentHistory: List<String>,
     val tokensUsed: Int,
     val costUsd: Float,
-    val savedAtMs: Long = System.currentTimeMillis()
+    val savedAtMs: Long = System.currentTimeMillis(),
+    val appStackIds: List<String> = emptyList(),
+    val taskNotes: Map<String, String> = emptyMap(),
+    val taskPlan: List<String> = emptyList()
 )
 
 data class TrajectoryMemory(

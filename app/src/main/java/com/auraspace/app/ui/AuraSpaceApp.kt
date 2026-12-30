@@ -433,6 +433,7 @@ fun AuraSpaceApp(
         EngineSettingsDialog(
             initial = settings,
             vaultStats = vaultStats,
+            mcpToken = viewModel.getMcpToken(),
             onDismiss = { showSettingsDialog = false },
             onSave = {
                 viewModel.updateEngineSettings(it)
